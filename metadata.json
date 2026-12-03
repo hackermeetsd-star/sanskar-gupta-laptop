@@ -1,0 +1,6 @@
+{
+  "name": "SchemeSetu - Indian Government Scheme Eligibility Platform",
+  "description": "Discover and check eligibility for Central and State Government welfare schemes, scholarships, agriculture, women empowerment, and MSME grants instantly.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
