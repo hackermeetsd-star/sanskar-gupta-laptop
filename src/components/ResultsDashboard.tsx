@@ -98,7 +98,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
               <div className="text-xs text-[#B8B8B8] mt-0.5">{st('eligibleStat')}</div>
             </div>
             <div className="text-center px-4">
-              <div className="text-3xl font-extrabold text-emerald-400 font-mono tabular-nums">{results.likely_eligible.length}</div>
+              <div className="text-3xl font-extrabold text-white font-mono tabular-nums">{results.likely_eligible.length}</div>
               <div className="text-xs text-[#B8B8B8] mt-0.5">{st('likelyStat')}</div>
             </div>
           </div>

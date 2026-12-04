@@ -1,11 +1,12 @@
-import React, { useState } from 'react';
-import { UserProfile, EligibilityResults } from '../types';
-import { ChevronRight, ChevronLeft, CheckCircle2, AlertCircle } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { UserProfile, EligibilityResults, CitizenUser } from '../types';
+import { ChevronRight, ChevronLeft, CheckCircle2, AlertCircle, UserCheck } from 'lucide-react';
 import { useSchemeTranslation } from '../context/SchemeTranslationContext';
 
 interface QuestionnaireProps {
   onResultsEvaluated: (results: EligibilityResults, profile: UserProfile) => void;
   language: string;
+  prefillUser?: CitizenUser | null;
 }
 
 const INDIAN_STATES = [
@@ -21,24 +22,41 @@ const INDIAN_STATES = [
 
 export const Questionnaire: React.FC<QuestionnaireProps> = ({
   onResultsEvaluated,
+  prefillUser = null,
 }) => {
   const { st, tState, tEnum } = useSchemeTranslation();
   const [step, setStep] = useState(1);
   const totalSteps = 4;
 
   const [profile, setProfile] = useState<UserProfile>({
-    age: 30,
-    state: 'Chhattisgarh',
-    district: 'Raipur',
+    age: prefillUser?.age ?? 30,
+    state: prefillUser?.state || 'Chhattisgarh',
+    district: prefillUser?.district || 'Raipur',
     residence_type: 'Rural',
-    gender: 'All',
+    gender: prefillUser?.gender || 'All',
     marital_status: 'Married',
-    annual_income: 180000,
-    category: 'OBC',
-    occupation: 'Farmer',
+    annual_income: prefillUser?.annual_income ?? 180000,
+    category: prefillUser?.category || 'OBC',
+    occupation: prefillUser?.occupation || 'Farmer',
     land_ownership_acres: 2,
     education_level: 'High School',
   });
+
+  useEffect(() => {
+    if (!prefillUser) return;
+    setProfile(prev => ({
+      ...prev,
+      ...(prefillUser.age !== null && prefillUser.age !== undefined ? { age: prefillUser.age } : {}),
+      ...(prefillUser.state ? { state: prefillUser.state } : {}),
+      ...(prefillUser.district ? { district: prefillUser.district } : {}),
+      ...(prefillUser.gender ? { gender: prefillUser.gender } : {}),
+      ...(prefillUser.category ? { category: prefillUser.category } : {}),
+      ...(prefillUser.occupation ? { occupation: prefillUser.occupation } : {}),
+      ...(prefillUser.annual_income !== null && prefillUser.annual_income !== undefined
+        ? { annual_income: prefillUser.annual_income }
+        : {}),
+    }));
+  }, [prefillUser]);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -116,6 +134,15 @@ export const Questionnaire: React.FC<QuestionnaireProps> = ({
 
         {/* Form Body */}
         <div className="p-8 space-y-6">
+          {prefillUser && (
+            <div className="p-3.5 bg-[#171717] border border-[#D4AF37]/30 text-[#F5D76E] rounded-xl text-xs flex items-center gap-2">
+              <UserCheck className="w-4 h-4 text-[#D4AF37] shrink-0" />
+              <span>
+                Pre-filled from {prefillUser.full_name}&apos;s Citizen Profile · Adjust any details below before evaluating.
+              </span>
+            </div>
+          )}
+
           {error && (
             <div className="p-4 bg-rose-950/60 border border-rose-500/40 text-rose-200 rounded-xl text-sm flex items-center gap-2">
               <AlertCircle className="w-5 h-5 shrink-0" />

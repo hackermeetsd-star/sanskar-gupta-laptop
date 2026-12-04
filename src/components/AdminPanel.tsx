@@ -11,7 +11,10 @@ import {
   Languages,
   Upload,
   Database,
-  RefreshCw
+  RefreshCw,
+  Sparkles,
+  Play,
+  HelpCircle
 } from 'lucide-react';
 import { DocumentGuide } from '../types';
 import { DOCUMENT_CATEGORIES } from '../data/documentsSeed';
@@ -65,8 +68,33 @@ const EMPTY_DOC_FORM = {
   last_verified: new Date().toISOString().split('T')[0],
 };
 
+interface AdminAppFeature {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  purpose: string;
+  page_name: string;
+  navigation_route: string;
+  how_to_access: string;
+  steps: string[];
+  required_info: string;
+  login_required: boolean;
+  is_functional: boolean;
+  notes?: string;
+}
+
+interface AdminAiFaq {
+  id: string;
+  topic: string;
+  question: string;
+  answer: string;
+  related_route: string;
+  is_active: boolean;
+}
+
 export const AdminPanel: React.FC<AdminPanelProps> = ({ onSchemeAdded, language }) => {
-  const [adminTab, setAdminTab] = useState<'schemes' | 'documents'>('schemes');
+  const [adminTab, setAdminTab] = useState<'schemes' | 'documents' | 'ai-knowledge'>('schemes');
 
   // Existing Scheme Form State (Preserved & Enhanced)
   const [formData, setFormData] = useState({
@@ -153,11 +181,201 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onSchemeAdded, language 
     offline_steps: '',
   });
 
+  // AI Knowledge Base Admin State
+  const [aiFeatures, setAiFeatures] = useState<AdminAppFeature[]>([]);
+  const [aiFaqs, setAiFaqs] = useState<AdminAiFaq[]>([]);
+  const [aiIndexStats, setAiIndexStats] = useState<{
+    totalFeatures: number;
+    totalFaqs: number;
+    totalSchemes: number;
+    totalDocs: number;
+    lastSynced?: string;
+  } | null>(null);
+  const [aiKnowledgeMsg, setAiKnowledgeMsg] = useState('');
+  const [aiKnowledgeErr, setAiKnowledgeErr] = useState('');
+  const [aiSyncing, setAiSyncing] = useState(false);
+  const [editingFeatureId, setEditingFeatureId] = useState<string | null>(null);
+  const [featureForm, setFeatureForm] = useState({
+    name: '',
+    category: 'Core Navigation',
+    page_name: '',
+    navigation_route: 'home',
+    description: '',
+    purpose: '',
+    how_to_access: '',
+    steps: '',
+    required_info: 'None',
+    login_required: false,
+    notes: '',
+  });
+  const [faqForm, setFaqForm] = useState({
+    id: '',
+    topic: 'General',
+    question: '',
+    answer: '',
+    related_route: 'home',
+  });
+  const [testPrompt, setTestPrompt] = useState('Scheme Setu mein kitne portals hain?');
+  const [testLang, setTestLang] = useState(language || 'en');
+  const [testingAi, setTestingAi] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    text: string;
+    toolsUsed?: string[];
+    actions?: Array<{ label: string; tab: string }>;
+  } | null>(null);
+
   useEffect(() => {
     if (adminTab === 'documents') {
       loadDocuments();
+    } else if (adminTab === 'ai-knowledge') {
+      loadAiKnowledge();
     }
   }, [adminTab]);
+
+  const loadAiKnowledge = async () => {
+    setAiKnowledgeErr('');
+    try {
+      const res = await fetch('/api/admin/ai-knowledge');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to load AI knowledge base');
+      setAiFeatures(Array.isArray(data.features) ? data.features : []);
+      setAiFaqs(Array.isArray(data.faqs) ? data.faqs : []);
+      if (data.indexStats) setAiIndexStats(data.indexStats);
+    } catch (e: any) {
+      setAiKnowledgeErr(e?.message || 'Unable to load AI Knowledge Base');
+    }
+  };
+
+  const handleSyncAiIndex = async () => {
+    setAiSyncing(true);
+    setAiKnowledgeMsg('');
+    setAiKnowledgeErr('');
+    try {
+      const res = await fetch('/api/admin/ai-knowledge/sync', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Sync failed');
+      setAiKnowledgeMsg(
+        `Synced ${data.totalFeatures} features, ${data.totalFaqs} FAQs, ${data.totalSchemes} schemes & ${data.totalDocs} document guides.`
+      );
+      await loadAiKnowledge();
+    } catch (e: any) {
+      setAiKnowledgeErr(e?.message || 'Failed to rebuild AI index');
+    } finally {
+      setAiSyncing(false);
+    }
+  };
+
+  const handleSaveFeature = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAiKnowledgeMsg('');
+    setAiKnowledgeErr('');
+    try {
+      const url = editingFeatureId
+        ? `/api/admin/ai-knowledge/features/${encodeURIComponent(editingFeatureId)}`
+        : '/api/admin/ai-knowledge/features';
+      const method = editingFeatureId ? 'PUT' : 'POST';
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(featureForm),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to save feature');
+      setAiKnowledgeMsg(editingFeatureId ? 'Feature updated in AI Knowledge Base.' : 'New feature added to AI Knowledge Base.');
+      setEditingFeatureId(null);
+      setFeatureForm({
+        name: '',
+        category: 'Core Navigation',
+        page_name: '',
+        navigation_route: 'home',
+        description: '',
+        purpose: '',
+        how_to_access: '',
+        steps: '',
+        required_info: 'None',
+        login_required: false,
+        notes: '',
+      });
+      await loadAiKnowledge();
+    } catch (e: any) {
+      setAiKnowledgeErr(e?.message || 'Failed to save feature');
+    }
+  };
+
+  const handleEditFeature = (feat: AdminAppFeature) => {
+    setEditingFeatureId(feat.id);
+    setFeatureForm({
+      name: feat.name,
+      category: feat.category,
+      page_name: feat.page_name,
+      navigation_route: feat.navigation_route,
+      description: feat.description,
+      purpose: feat.purpose,
+      how_to_access: feat.how_to_access,
+      steps: (feat.steps || []).join('\n'),
+      required_info: feat.required_info || 'None',
+      login_required: Boolean(feat.login_required),
+      notes: feat.notes || '',
+    });
+  };
+
+  const handleDeleteFeature = async (id: string) => {
+    const res = await fetch(`/api/admin/ai-knowledge/features/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      setAiKnowledgeMsg('Feature removed from AI Knowledge Base.');
+      await loadAiKnowledge();
+    }
+  };
+
+  const handleSaveFaq = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAiKnowledgeMsg('');
+    setAiKnowledgeErr('');
+    try {
+      const res = await fetch('/api/admin/ai-knowledge/faqs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(faqForm),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to save FAQ');
+      setAiKnowledgeMsg('FAQ & appointment instruction saved to AI Knowledge Base.');
+      setFaqForm({ id: '', topic: 'General', question: '', answer: '', related_route: 'home' });
+      await loadAiKnowledge();
+    } catch (e: any) {
+      setAiKnowledgeErr(e?.message || 'Failed to save FAQ');
+    }
+  };
+
+  const handleDeleteFaq = async (id: string) => {
+    const res = await fetch(`/api/admin/ai-knowledge/faqs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      setAiKnowledgeMsg('FAQ deleted.');
+      await loadAiKnowledge();
+    }
+  };
+
+  const handleTestAiResponse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!testPrompt.trim()) return;
+    setTestingAi(true);
+    setAiKnowledgeErr('');
+    setTestResult(null);
+    try {
+      const res = await fetch('/api/admin/ai-knowledge/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: testPrompt, language: testLang }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'AI test failed');
+      setTestResult(data);
+    } catch (e: any) {
+      setAiKnowledgeErr(e?.message || 'Failed to test AI response');
+    } finally {
+      setTestingAi(false);
+    }
+  };
 
   const loadDocuments = async () => {
     try {
@@ -594,9 +812,372 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onSchemeAdded, language 
           <FileText className={`w-4 h-4 ${adminTab === 'documents' ? 'text-[#080808]' : 'text-[#D4AF37]'}`} aria-hidden="true" />
           <span>Document Kaise Banwayein Admin</span>
         </button>
+        <button
+          onClick={() => setAdminTab('ai-knowledge')}
+          className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all ${
+            adminTab === 'ai-knowledge'
+              ? 'bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] text-[#080808] shadow-md'
+              : 'text-[#B8B8B8] hover:text-white hover:bg-[#171717]'
+          }`}
+        >
+          <Sparkles className={`w-4 h-4 ${adminTab === 'ai-knowledge' ? 'text-[#080808]' : 'text-[#D4AF37]'}`} aria-hidden="true" />
+          <span>AI Knowledge Base</span>
+        </button>
       </div>
 
-      {adminTab === 'schemes' ? (
+      {adminTab === 'ai-knowledge' ? (
+        <div className="space-y-6">
+          <div className="bg-[#111111] rounded-3xl border border-[#D4AF37]/25 overflow-hidden shadow-2xl">
+            <div className="bg-gradient-to-r from-[#171717] via-[#1C170B] to-[#111111] border-b border-[#D4AF37]/25 p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <span className="text-xs uppercase tracking-wider bg-[#D4AF37]/15 border border-[#D4AF37]/30 text-[#F5D76E] font-bold px-3 py-1 rounded-full">
+                  AI Knowledge & RAG Index
+                </span>
+                <h2 className="text-2xl font-bold text-white mt-2">Scheme Setu AI Knowledge Management</h2>
+                <p className="text-sm text-[#B8B8B8] mt-1">
+                  Manage indexed app features, appointment & portal FAQs, rebuild the RAG knowledge index, and test live AI answers.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSyncAiIndex}
+                disabled={aiSyncing}
+                className="px-4 py-3 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] text-[#080808] font-extrabold text-xs inline-flex items-center gap-2 shrink-0 hover:brightness-105 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-4 h-4 ${aiSyncing ? 'animate-spin' : ''}`} />
+                <span>{aiSyncing ? 'Syncing Index...' : 'Rebuild / Sync AI Index'}</span>
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              {aiKnowledgeMsg && (
+                <div className="p-3.5 bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 rounded-xl text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{aiKnowledgeMsg}</span>
+                </div>
+              )}
+              {aiKnowledgeErr && (
+                <div className="p-3.5 bg-red-500/10 border border-red-500/30 text-red-300 rounded-xl text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{aiKnowledgeErr}</span>
+                </div>
+              )}
+
+              {aiIndexStats && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="bg-[#171717] p-4 rounded-2xl border border-[#D4AF37]/20">
+                    <div className="text-xs text-[#B8B8B8]">Indexed Features</div>
+                    <div className="text-xl font-extrabold text-[#F5D76E] mt-1">{aiIndexStats.totalFeatures}</div>
+                  </div>
+                  <div className="bg-[#171717] p-4 rounded-2xl border border-[#D4AF37]/20">
+                    <div className="text-xs text-[#B8B8B8]">Custom AI FAQs</div>
+                    <div className="text-xl font-extrabold text-[#F5D76E] mt-1">{aiIndexStats.totalFaqs}</div>
+                  </div>
+                  <div className="bg-[#171717] p-4 rounded-2xl border border-[#D4AF37]/20">
+                    <div className="text-xs text-[#B8B8B8]">Verified Schemes</div>
+                    <div className="text-xl font-extrabold text-white mt-1">{aiIndexStats.totalSchemes.toLocaleString('en-IN')}</div>
+                  </div>
+                  <div className="bg-[#171717] p-4 rounded-2xl border border-[#D4AF37]/20">
+                    <div className="text-xs text-[#B8B8B8]">Document Guides</div>
+                    <div className="text-xl font-extrabold text-white mt-1">{aiIndexStats.totalDocs.toLocaleString('en-IN')}</div>
+                  </div>
+                </div>
+              )}
+
+              {/* Live Test AI Sandbox */}
+              <form onSubmit={handleTestAiResponse} className="bg-[#171717] p-5 rounded-2xl border border-[#D4AF37]/30 space-y-3">
+                <h3 className="text-sm font-bold text-[#F5D76E] flex items-center gap-2">
+                  <Play className="w-4 h-4 text-[#D4AF37]" />
+                  <span>Test AI Response (Live Function Calling + Knowledge Check)</span>
+                </h3>
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <input
+                    type="text"
+                    value={testPrompt}
+                    onChange={e => setTestPrompt(e.target.value)}
+                    placeholder="Ask a test question (e.g. 'Appointment kaise book karun?' or 'Chhattisgarh ki schemes dikhao')"
+                    className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#111111] border border-[#D4AF37]/25 text-white text-sm outline-none focus:border-[#D4AF37]"
+                  />
+                  <select
+                    value={testLang}
+                    onChange={e => setTestLang(e.target.value)}
+                    className="px-3 py-2.5 rounded-xl bg-[#111111] border border-[#D4AF37]/25 text-[#F5D76E] text-xs font-bold"
+                  >
+                    {LANGUAGES.map(l => (
+                      <option key={l.code} value={l.code}>{l.name}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={testingAi || !testPrompt.trim()}
+                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] text-[#080808] font-extrabold text-xs shrink-0 disabled:opacity-50"
+                  >
+                    {testingAi ? 'Testing...' : 'Run Test'}
+                  </button>
+                </div>
+                {testResult && (
+                  <div className="bg-[#080808] p-4 rounded-xl border border-[#D4AF37]/25 space-y-2.5 text-xs">
+                    <div className="text-white whitespace-pre-line leading-relaxed">{testResult.text}</div>
+                    {(testResult.toolsUsed?.length || testResult.actions?.length) ? (
+                      <div className="pt-2 border-t border-[#D4AF37]/15 flex flex-wrap gap-2">
+                        {testResult.toolsUsed?.map(t => (
+                          <span key={t} className="px-2 py-0.5 rounded bg-[#171717] border border-[#D4AF37]/30 text-[#D4AF37] font-mono">
+                            tool: {t}
+                          </span>
+                        ))}
+                        {testResult.actions?.map((a, idx) => (
+                          <span key={idx} className="px-2 py-0.5 rounded bg-[#D4AF37]/15 border border-[#D4AF37]/40 text-[#F5D76E] font-bold">
+                            action: {a.label} → {a.tab}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+              </form>
+            </div>
+          </div>
+
+          {/* Indexed Features List + Editor */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-[#111111] rounded-3xl border border-[#D4AF37]/25 p-6 space-y-4">
+              <h3 className="text-base font-bold text-white flex items-center gap-2">
+                <Database className="w-4 h-4 text-[#D4AF37]" />
+                <span>Indexed App Features ({aiFeatures.length})</span>
+              </h3>
+              <div className="space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
+                {aiFeatures.map(feat => (
+                  <div key={feat.id} className="bg-[#171717] p-3.5 rounded-xl border border-[#D4AF37]/20 space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-bold text-white">{feat.name}</div>
+                        <div className="text-[11px] text-[#F5D76E]">
+                          Route: <code className="font-mono">{feat.navigation_route}</code> · {feat.category}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleEditFeature(feat)}
+                          aria-label={`Edit ${feat.name}`}
+                          className="p-1.5 rounded-lg bg-[#111111] border border-[#D4AF37]/30 text-[#F5D76E] hover:bg-[#D4AF37] hover:text-[#080808]"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteFeature(feat.id)}
+                          aria-label={`Delete ${feat.name}`}
+                          className="p-1.5 rounded-lg bg-[#111111] border border-red-500/30 text-red-400 hover:bg-red-500/20"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-xs text-[#B8B8B8]">{feat.description}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveFeature} className="bg-[#111111] rounded-3xl border border-[#D4AF37]/25 p-6 space-y-3.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-[#F5D76E]">
+                  {editingFeatureId ? 'Edit App Feature' : 'Add New App Feature'}
+                </h3>
+                {editingFeatureId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingFeatureId(null);
+                      setFeatureForm({
+                        name: '',
+                        category: 'Core Navigation',
+                        page_name: '',
+                        navigation_route: 'home',
+                        description: '',
+                        purpose: '',
+                        how_to_access: '',
+                        steps: '',
+                        required_info: 'None',
+                        login_required: false,
+                        notes: '',
+                      });
+                    }}
+                    className="text-xs text-[#B8B8B8] underline hover:text-white"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className={labelClass}>Feature Name</label>
+                  <input
+                    required
+                    type="text"
+                    value={featureForm.name}
+                    onChange={e => setFeatureForm({ ...featureForm, name: e.target.value })}
+                    className={compactInputClass}
+                  />
+                </div>
+                <div>
+                  <label className={labelClass}>Navigation Route</label>
+                  <select
+                    value={featureForm.navigation_route}
+                    onChange={e => setFeatureForm({ ...featureForm, navigation_route: e.target.value })}
+                    className={compactInputClass}
+                  >
+                    <option value="home">home</option>
+                    <option value="questionnaire">questionnaire</option>
+                    <option value="directory">directory</option>
+                    <option value="documents">documents</option>
+                    <option value="tracker">tracker</option>
+                    <option value="admin">admin</option>
+                    <option value="language-settings">language-settings</option>
+                    <option value="ai-assistant">ai-assistant</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className={labelClass}>Page Name</label>
+                  <input
+                    type="text"
+                    value={featureForm.page_name}
+                    onChange={e => setFeatureForm({ ...featureForm, page_name: e.target.value })}
+                    placeholder="e.g. Document Guide"
+                    className={compactInputClass}
+                  />
+                </div>
+                <div>
+                  <label className={labelClass}>Category</label>
+                  <input
+                    type="text"
+                    value={featureForm.category}
+                    onChange={e => setFeatureForm({ ...featureForm, category: e.target.value })}
+                    className={compactInputClass}
+                  />
+                </div>
+              </div>
+              <div>
+                <label className={labelClass}>Description</label>
+                <textarea
+                  required
+                  rows={2}
+                  value={featureForm.description}
+                  onChange={e => setFeatureForm({ ...featureForm, description: e.target.value })}
+                  className={compactInputClass}
+                />
+              </div>
+              <div>
+                <label className={labelClass}>How to Access</label>
+                <input
+                  type="text"
+                  value={featureForm.how_to_access}
+                  onChange={e => setFeatureForm({ ...featureForm, how_to_access: e.target.value })}
+                  className={compactInputClass}
+                />
+              </div>
+              <div>
+                <label className={labelClass}>Step-by-Step Usage (one step per line)</label>
+                <textarea
+                  rows={3}
+                  value={featureForm.steps}
+                  onChange={e => setFeatureForm({ ...featureForm, steps: e.target.value })}
+                  className={compactInputClass}
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] text-[#080808] font-extrabold text-xs"
+              >
+                {editingFeatureId ? 'Update Feature in Knowledge Base' : 'Save Feature to Knowledge Base'}
+              </button>
+            </form>
+          </div>
+
+          {/* Admin FAQs & Appointment Guidance */}
+          <div className="bg-[#111111] rounded-3xl border border-[#D4AF37]/25 p-6 space-y-5">
+            <h3 className="text-base font-bold text-white flex items-center gap-2">
+              <HelpCircle className="w-4 h-4 text-[#D4AF37]" />
+              <span>AI FAQs, Appointment Instructions & Custom Guidance ({aiFaqs.length})</span>
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+                {aiFaqs.map(fq => (
+                  <div key={fq.id} className="bg-[#171717] p-3.5 rounded-xl border border-[#D4AF37]/20 space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="text-[10px] font-bold uppercase text-[#D4AF37]">{fq.topic}</span>
+                        <div className="text-xs font-bold text-white">{fq.question}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteFaq(fq.id)}
+                        className="p-1 rounded-lg bg-[#111111] text-red-400 hover:bg-red-500/20 shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <p className="text-xs text-[#B8B8B8] leading-relaxed">{fq.answer}</p>
+                  </div>
+                ))}
+              </div>
+
+              <form onSubmit={handleSaveFaq} className="bg-[#171717] p-4 rounded-2xl border border-[#D4AF37]/25 space-y-3">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className={labelClass}>Topic</label>
+                    <input
+                      type="text"
+                      value={faqForm.topic}
+                      onChange={e => setFaqForm({ ...faqForm, topic: e.target.value })}
+                      className={compactInputClass}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelClass}>Related Route</label>
+                    <input
+                      type="text"
+                      value={faqForm.related_route}
+                      onChange={e => setFaqForm({ ...faqForm, related_route: e.target.value })}
+                      className={compactInputClass}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className={labelClass}>Question</label>
+                  <input
+                    required
+                    type="text"
+                    value={faqForm.question}
+                    onChange={e => setFaqForm({ ...faqForm, question: e.target.value })}
+                    placeholder="e.g. Appointment kaise reschedule karun?"
+                    className={compactInputClass}
+                  />
+                </div>
+                <div>
+                  <label className={labelClass}>Official App-First Answer</label>
+                  <textarea
+                    required
+                    rows={3}
+                    value={faqForm.answer}
+                    onChange={e => setFaqForm({ ...faqForm, answer: e.target.value })}
+                    className={compactInputClass}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] text-[#080808] font-extrabold text-xs"
+                >
+                  Add FAQ / Appointment Instruction
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      ) : adminTab === 'schemes' ? (
         <div className="bg-[#111111] rounded-3xl shadow-2xl border border-[#D4AF37]/25 overflow-hidden">
           <div className="bg-gradient-to-r from-[#171717] via-[#1C170B] to-[#111111] border-b border-[#D4AF37]/25 p-8 text-white">
             <div className="flex items-center gap-3 mb-2">

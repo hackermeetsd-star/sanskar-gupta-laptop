@@ -20,12 +20,16 @@ import {
   RefreshCw,
   AlertTriangle,
   Languages,
+  MapPin,
+  Sparkles,
 } from 'lucide-react';
 
 interface SchemeDetailModalProps {
   scheme: Scheme | null;
   onClose: () => void;
   onSaveScheme: (schemeId: string) => void;
+  onFindNearestOffice?: (scheme: Scheme) => void;
+  onAskAiAboutScheme?: (scheme: Scheme) => void;
   isSaved: boolean;
   language: string;
 }
@@ -44,6 +48,8 @@ export const SchemeDetailModal: React.FC<SchemeDetailModalProps> = ({
   scheme,
   onClose,
   onSaveScheme,
+  onFindNearestOffice,
+  onAskAiAboutScheme,
   isSaved,
   language,
 }) => {
@@ -149,7 +155,7 @@ export const SchemeDetailModal: React.FC<SchemeDetailModalProps> = ({
                   </>
                 )}
                 <span aria-hidden="true" className="text-[#D4AF37]/60">·</span>
-                <span className={scheme.application_status === 'Closed' ? 'text-rose-400' : 'text-emerald-400'}>
+                <span className={scheme.application_status === 'Closed' ? 'text-rose-400' : 'text-[#F5D76E]'}>
                   {displayScheme.application_status || st('statusOpenOption')}
                 </span>
               </div>
@@ -213,7 +219,7 @@ export const SchemeDetailModal: React.FC<SchemeDetailModalProps> = ({
           {/* Dynamic Translation Status / Fallback Notice */}
           {language !== 'en' && isTranslating && (
             <div className="no-print p-3.5 rounded-xl bg-[#171717] border border-[#D4AF37]/40 text-xs text-[#F5D76E] flex items-center gap-2.5">
-              <Languages className="w-4 h-4 text-[#D4AF37] animate-pulse shrink-0" />
+              <Languages className="w-4 h-4 text-[#D4AF37] shrink-0" />
               <span>{st('translatingFullScheme')}</span>
             </div>
           )}
@@ -480,25 +486,49 @@ export const SchemeDetailModal: React.FC<SchemeDetailModalProps> = ({
 
         {/* Sticky Footer Actions */}
         <div className="no-print sticky bottom-0 bg-[#171717] p-5 sm:p-6 border-t border-[#D4AF37]/30 flex flex-wrap items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => onSaveScheme(scheme.id)}
-            aria-label={isSaved ? st('bookmarkedInTracker') : st('bookmarkSchemeBtn')}
-            className={`px-5 py-3 rounded-xl font-bold text-sm flex items-center gap-2 transition-all border ${
-              isSaved
-                ? 'bg-[#D4AF37]/20 border-[#D4AF37] text-[#F5D76E]'
-                : 'bg-[#111111] border-[#D4AF37]/30 text-white hover:border-[#F5D76E]'
-            }`}
-          >
-            {isSaved ? <Check className="w-4 h-4" /> : <Bookmark className="w-4 h-4 text-[#D4AF37]" />}
-            <span>{isSaved ? st('bookmarkedInTracker') : st('bookmarkSchemeBtn')}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => onSaveScheme(scheme.id)}
+              aria-label={isSaved ? st('bookmarkedInTracker') : st('bookmarkSchemeBtn')}
+              className={`px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 transition-all border ${
+                isSaved
+                  ? 'bg-[#D4AF37]/20 border-[#D4AF37] text-[#F5D76E]'
+                  : 'bg-[#111111] border-[#D4AF37]/30 text-white hover:border-[#F5D76E]'
+              }`}
+            >
+              {isSaved ? <Check className="w-4 h-4" /> : <Bookmark className="w-4 h-4 text-[#D4AF37]" />}
+              <span>{isSaved ? st('bookmarkedInTracker') : st('bookmarkSchemeBtn')}</span>
+            </button>
+
+            {onFindNearestOffice && (
+              <button
+                type="button"
+                onClick={() => onFindNearestOffice(scheme)}
+                className="px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 bg-[#111111] border border-[#D4AF37]/45 text-[#F5D76E] hover:bg-[#1E1E1E] hover:border-[#F5D76E] transition-all cursor-pointer"
+              >
+                <MapPin className="w-4 h-4 text-[#D4AF37]" />
+                <span>Find Nearest Office</span>
+              </button>
+            )}
+
+            {onAskAiAboutScheme && (
+              <button
+                type="button"
+                onClick={() => onAskAiAboutScheme(scheme)}
+                className="px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 bg-[#111111] border border-[#D4AF37]/35 text-white hover:border-[#F5D76E] hover:text-[#F5D76E] transition-all cursor-pointer"
+              >
+                <Sparkles className="w-4 h-4 text-[#D4AF37]" />
+                <span>Ask AI</span>
+              </button>
+            )}
+          </div>
 
           <a
             href={safeUrl(scheme.official_link)}
             target="_blank"
             rel="noopener noreferrer"
-            className="px-6 py-3 bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] hover:brightness-110 text-[#080808] font-extrabold rounded-xl shadow-md transition-all flex items-center gap-2 text-sm"
+            className="px-5 py-2.5 bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] hover:brightness-110 text-[#080808] font-extrabold rounded-xl shadow-md transition-all flex items-center gap-2 text-xs sm:text-sm"
           >
             <span>{st('applyOfficialWebsiteBtn')}</span>
             <ExternalLink className="w-4 h-4" aria-hidden="true" />

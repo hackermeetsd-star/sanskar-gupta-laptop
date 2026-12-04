@@ -17,7 +17,7 @@ import {
   ShieldCheck,
   Compass
 } from 'lucide-react';
-import { DocumentGuide } from '../types';
+import { DocumentGuide, SelectedOffice, UserLocationContext } from '../types';
 import { DOCUMENT_CATEGORIES } from '../data/documentsSeed';
 import { INDIAN_STATES_AND_UTS, getStatePortalInfo } from '../data/indianStatesDistricts';
 import { LANGUAGES } from '../i18n';
@@ -28,6 +28,23 @@ import { DocumentDetailPage } from './DocumentDetailPage';
 interface DocumentGuideSectionProps {
   language: string;
   setLanguage: (lang: string) => void;
+  targetDocumentId?: string | null;
+  targetState?: string | null;
+  targetFocusSection?: 'office' | 'top' | null;
+  navigationToken?: number;
+  selectedOffice?: SelectedOffice | null;
+  userLocation?: UserLocationContext | null;
+  onSelectOffice?: (office: SelectedOffice) => void;
+  onBookAppointmentForOffice?: (
+    office: SelectedOffice,
+    meta?: {
+      documentId?: string;
+      documentName?: string;
+      department?: string;
+      officialAppointmentUrl?: string;
+    }
+  ) => void;
+  onLocationResolved?: (loc: UserLocationContext) => void;
   onActiveDocumentChange?: (doc: {
     id: string;
     name: string;
@@ -58,13 +75,24 @@ const DEFAULT_FILTERS: FilterState = {
 export const DocumentGuideSection: React.FC<DocumentGuideSectionProps> = ({
   language,
   setLanguage,
+  targetDocumentId = null,
+  targetState = null,
+  targetFocusSection = null,
+  navigationToken = 0,
+  selectedOffice = null,
+  userLocation = null,
+  onSelectOffice,
+  onBookAppointmentForOffice,
+  onLocationResolved,
   onActiveDocumentChange,
 }) => {
   const { dtDoc, st, tDocCategory, tState, tDynamic, translateDynamicTexts } = useSchemeTranslation();
   const [documents, setDocuments] = useState<DocumentGuide[]>([]);
   const [loading, setLoading] = useState(true);
-  const [activeDocId, setActiveDocId] = useState<string | null>(null);
-  const [detailLocation, setDetailLocation] = useState<{ state: string; district: string } | null>(null);
+  const [activeDocId, setActiveDocId] = useState<string | null>(targetDocumentId || null);
+  const [detailLocation, setDetailLocation] = useState<{ state: string; district: string } | null>(
+    targetState && targetState !== 'All' ? { state: targetState, district: 'All Districts' } : null
+  );
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
   const [visibleCount, setVisibleCount] = useState(48);
   const [translatingCards, setTranslatingCards] = useState(false);
@@ -90,6 +118,21 @@ export const DocumentGuideSection: React.FC<DocumentGuideSectionProps> = ({
     setDraftFilters(prev => ({ ...prev, language }));
     setAppliedFilters(prev => ({ ...prev, language }));
   }, [language]);
+
+  // Apply AI deep-navigation presets when navigationToken increments
+  useEffect(() => {
+    if (navigationToken <= 0) return;
+    if (targetState && targetState !== 'All') {
+      setDraftFilters(prev => ({ ...prev, state: targetState, district: 'All Districts' }));
+      setAppliedFilters(prev => ({ ...prev, state: targetState, district: 'All Districts' }));
+      setDetailLocation({ state: targetState, district: 'All Districts' });
+    }
+    if (targetDocumentId) {
+      setActiveDocId(targetDocumentId);
+    } else if (targetFocusSection === 'top') {
+      setActiveDocId(null);
+    }
+  }, [navigationToken, targetDocumentId, targetState, targetFocusSection]);
 
   useEffect(() => {
     return () => {
@@ -287,10 +330,17 @@ export const DocumentGuideSection: React.FC<DocumentGuideSectionProps> = ({
     return (
       <DocumentDetailPage
         documentId={activeDocId}
-        initialState={appliedFilters.state}
-        initialDistrict={appliedFilters.district}
+        initialState={detailLocation?.state || appliedFilters.state}
+        initialDistrict={detailLocation?.district || appliedFilters.district}
+        focusSection={targetFocusSection}
+        focusToken={navigationToken}
         language={language}
         setLanguage={setLanguage}
+        selectedOffice={selectedOffice}
+        userLocation={userLocation}
+        onSelectOffice={onSelectOffice}
+        onBookAppointmentForOffice={onBookAppointmentForOffice}
+        onLocationResolved={onLocationResolved}
         onContextLocationChange={(stName, distName) =>
           setDetailLocation({ state: stName, district: distName })
         }
@@ -801,7 +851,7 @@ export const DocumentGuideSection: React.FC<DocumentGuideSectionProps> = ({
           {loading ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {[1, 2, 3, 4, 5, 6].map(n => (
-                <div key={n} className="h-72 bg-[#151515] rounded-2xl border border-[#D4AF37]/20 animate-pulse p-5" />
+                <div key={n} className="h-72 bg-[#151515] rounded-2xl border border-[#D4AF37]/20 opacity-60 p-5" />
               ))}
             </div>
           ) : documents.length === 0 ? (

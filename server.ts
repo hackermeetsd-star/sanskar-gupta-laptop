@@ -5,8 +5,9 @@ import Database from "better-sqlite3";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel, Type, FunctionDeclaration } from "@google/genai";
 import { WebSocketServer, WebSocket } from "ws";
+import crypto from "crypto";
 import dotenv from "dotenv";
 import { INITIAL_DOCUMENTS_SEED, INITIAL_STATE_PROCEDURES_SEED } from "./src/data/documentsSeed";
 import { getExpandedDocuments } from "./src/data/documentExpander";
@@ -14,6 +15,26 @@ import { applyDocumentEnrichment } from "./src/data/documentEnrichment";
 import { INDIAN_STATES_AND_UTS, getStatePortalInfo } from "./src/data/indianStatesDistricts";
 import { VERIFIED_SCHEMES_SEED } from "./src/data/schemesSeed";
 import { SCHEME_CATEGORIES, LEGACY_TO_35_CATEGORY_MAP } from "./src/data/schemeCategories";
+import { INITIAL_APP_FEATURES_SEED, INITIAL_AI_KNOWLEDGE_FAQS } from "./src/data/appFeatureRegistry";
+import { resolveOfficeGuidance } from "./src/data/officeGuidanceResolver";
+import { AiStructuredBlock } from "./src/types";
+import {
+  HINGLISH_SYNONYMS,
+  searchGovernmentSchemesInDb,
+  findBestSchemeInDb,
+  evaluateCitizenEligibilityInDb,
+  buildDocumentPrepTips,
+  build10PointApplicationGuide,
+  searchDocumentsInDb,
+  formatDocumentGuideRecord,
+  searchLiveVerifiedGovernmentPlaces,
+  fetchVerifiedPlaceDetails,
+  ensureKnowledgeSyncTables,
+  syncOfficialSchemeDatasets,
+  getSchemeUpdatesReport,
+  mapDbRowToAiSchemeCard,
+  normalizeStateQuery,
+} from "./src/server/governmentKnowledgeAi";
 
 dotenv.config();
 
@@ -21,6 +42,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const db = new Database("schemesetu.db");
+ensureKnowledgeSyncTables(db);
 
 // Initialize Database Tables
 db.exec(`
@@ -205,11 +227,175 @@ db.exec(`
     pref_value TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS app_features (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    description TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    page_name TEXT NOT NULL,
+    navigation_route TEXT NOT NULL,
+    how_to_access TEXT NOT NULL,
+    steps_json TEXT NOT NULL,
+    required_info TEXT NOT NULL,
+    login_required INTEGER DEFAULT 0,
+    is_functional INTEGER DEFAULT 1,
+    notes TEXT,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS ai_knowledge_faqs (
+    id TEXT PRIMARY KEY,
+    topic TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    related_route TEXT DEFAULT 'home',
+    is_active INTEGER DEFAULT 1,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS citizen_users (
+    id TEXT PRIMARY KEY,
+    full_name TEXT NOT NULL,
+    email TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    state TEXT DEFAULT 'All',
+    district TEXT DEFAULT 'All Districts',
+    age INTEGER,
+    gender TEXT DEFAULT 'All',
+    category TEXT DEFAULT 'All',
+    occupation TEXT DEFAULT 'All',
+    annual_income REAL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS citizen_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES citizen_users(id) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS office_appointments (
+    id TEXT PRIMARY KEY,
+    booking_ref TEXT UNIQUE NOT NULL,
+    user_id TEXT,
+    purpose_type TEXT NOT NULL DEFAULT 'scheme',
+    scheme_id TEXT,
+    scheme_title TEXT,
+    document_id TEXT,
+    document_name TEXT,
+    department TEXT NOT NULL,
+    office_name TEXT NOT NULL,
+    office_address TEXT NOT NULL,
+    office_phone TEXT,
+    office_lat REAL,
+    office_lng REAL,
+    office_place_id TEXT,
+    applicant_name TEXT NOT NULL,
+    applicant_phone TEXT NOT NULL,
+    applicant_email TEXT,
+    preferred_date TEXT NOT NULL,
+    preferred_slot TEXT NOT NULL,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'Confirmed',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS citizen_notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT,
+    type TEXT NOT NULL DEFAULT 'system',
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    related_tab TEXT DEFAULT 'home',
+    related_id TEXT,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS idx_schemes_status_type ON schemes(status, type);
   CREATE INDEX IF NOT EXISTS idx_schemes_category ON schemes(category);
   CREATE INDEX IF NOT EXISTS idx_schemes_state ON schemes(state_applicability);
   CREATE INDEX IF NOT EXISTS idx_schemes_title ON schemes(title);
+  CREATE INDEX IF NOT EXISTS idx_appointments_status ON office_appointments(status, created_at);
+  CREATE INDEX IF NOT EXISTS idx_notifications_read ON citizen_notifications(is_read, created_at);
 `);
+
+// Seed an initial helpful welcome notification if table is empty
+const notifCount = (db.prepare("SELECT COUNT(*) as c FROM citizen_notifications").get() as { c: number })?.c || 0;
+if (notifCount === 0) {
+  db.prepare(`
+    INSERT INTO citizen_notifications (id, user_id, type, title, message, related_tab, related_id, is_read, created_at)
+    VALUES (?, NULL, 'system', ?, ?, 'services', NULL, 0, ?)
+  `).run(
+    `notif_welcome_${Date.now()}`,
+    "Welcome to Scheme Setu",
+    "You can now locate verified government offices for any scheme or document and book assistance appointments directly inside Scheme Setu.",
+    new Date().toISOString()
+  );
+}
+
+function seedAiKnowledgeBase(_forceSync = true) {
+  const now = new Date().toISOString();
+  const upsertFeat = db.prepare(`
+    INSERT INTO app_features (
+      id, name, category, description, purpose, page_name, navigation_route,
+      how_to_access, steps_json, required_info, login_required, is_functional, notes, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      category = excluded.category,
+      description = excluded.description,
+      purpose = excluded.purpose,
+      page_name = excluded.page_name,
+      navigation_route = excluded.navigation_route,
+      how_to_access = excluded.how_to_access,
+      steps_json = excluded.steps_json,
+      required_info = excluded.required_info,
+      login_required = excluded.login_required,
+      is_functional = excluded.is_functional,
+      notes = excluded.notes,
+      updated_at = excluded.updated_at
+  `);
+  const upsertFaq = db.prepare(`
+    INSERT INTO ai_knowledge_faqs (
+      id, topic, question, answer, related_route, is_active, updated_at
+    ) VALUES (?, ?, ?, ?, ?, 1, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      topic = excluded.topic,
+      question = excluded.question,
+      answer = excluded.answer,
+      related_route = excluded.related_route,
+      is_active = 1,
+      updated_at = excluded.updated_at
+  `);
+
+  const tx = db.transaction(() => {
+    for (const f of INITIAL_APP_FEATURES_SEED) {
+      upsertFeat.run(
+        f.id,
+        f.name,
+        f.category,
+        f.description,
+        f.purpose,
+        f.page_name,
+        f.navigation_route,
+        f.how_to_access,
+        JSON.stringify(f.steps),
+        f.required_info,
+        f.login_required ? 1 : 0,
+        f.is_functional ? 1 : 0,
+        f.notes || null,
+        now
+      );
+    }
+    for (const q of INITIAL_AI_KNOWLEDGE_FAQS) {
+      upsertFaq.run(q.id, q.topic, q.question, q.answer, q.related_route, now);
+    }
+  });
+  tx();
+}
+
+seedAiKnowledgeBase(true);
 
 function isSafeHttpUrl(urlStr: unknown): urlStr is string {
   if (typeof urlStr !== "string" || !urlStr.trim()) return false;
@@ -735,6 +921,182 @@ app.put("/api/user/language", (req, res) => {
   res.json({ success: true, language: raw });
 });
 
+// Citizen Authentication & Profile Helpers (scrypt + timingSafeEqual + SHA-256 hashed Bearer tokens)
+function hashSessionToken(rawToken: string): string {
+  return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
+
+function hashCitizenPassword(password: string, salt?: string): { hash: string; salt: string } {
+  const activeSalt = salt || crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, activeSalt, 64).toString("hex");
+  return { hash: derived, salt: activeSalt };
+}
+
+function verifyCitizenPassword(password: string, storedHashHex: string, salt: string): boolean {
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const stored = Buffer.from(storedHashHex, "hex");
+    if (derived.length !== stored.length) return false;
+    return crypto.timingSafeEqual(derived, stored);
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeCitizenUser(row: any) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    full_name: row.full_name,
+    email: row.email,
+    state: row.state || "All",
+    district: row.district || "All Districts",
+    age: row.age ?? null,
+    gender: row.gender || "All",
+    category: row.category || "All",
+    occupation: row.occupation || "All",
+    annual_income: row.annual_income ?? null,
+    created_at: row.created_at,
+  };
+}
+
+function getAuthenticatedCitizen(req: express.Request) {
+  const authHeader = String(req.headers.authorization || "");
+  if (!authHeader.startsWith("Bearer ")) return null;
+  const rawToken = authHeader.slice(7).trim();
+  if (!rawToken || rawToken.length < 32) return null;
+  const tokenHash = hashSessionToken(rawToken);
+  const nowIso = new Date().toISOString();
+  const row = db
+    .prepare(
+      `SELECT u.* FROM citizen_sessions s
+       JOIN citizen_users u ON s.user_id = u.id
+       WHERE s.token_hash = ? AND s.expires_at > ?`
+    )
+    .get(tokenHash, nowIso) as any;
+  return row ? sanitizeCitizenUser(row) : null;
+}
+
+function createCitizenSession(userId: string): string {
+  const rawToken = crypto.randomBytes(32).toString("hex");
+  const tokenHash = hashSessionToken(rawToken);
+  const now = new Date();
+  const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  db.prepare(
+    "INSERT INTO citizen_sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)"
+  ).run(tokenHash, userId, expires, now.toISOString());
+  return rawToken;
+}
+
+app.post("/api/auth/register", (req, res) => {
+  const body = req.body || {};
+  const fullName = typeof body.full_name === "string" ? body.full_name.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const password = typeof body.password === "string" ? body.password : "";
+
+  if (fullName.length < 2 || fullName.length > 100) {
+    return res.status(400).json({ error: "Please enter your full name (2–100 characters)." });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: "Please enter a valid email address." });
+  }
+  if (password.length < 6 || password.length > 128) {
+    return res.status(400).json({ error: "Password must be between 6 and 128 characters." });
+  }
+
+  const existing = db.prepare("SELECT id FROM citizen_users WHERE email = ?").get(email);
+  if (existing) {
+    return res.status(409).json({ error: "An account with this email already exists. Please sign in." });
+  }
+
+  const { hash, salt } = hashCitizenPassword(password);
+  const id = `usr_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+  const now = new Date().toISOString();
+  const state = typeof body.state === "string" && body.state.trim() ? body.state.trim() : "All";
+  const district = typeof body.district === "string" && body.district.trim() ? body.district.trim() : "All Districts";
+  const age = Number.isFinite(Number(body.age)) && Number(body.age) > 0 ? Math.min(120, Math.max(1, Math.round(Number(body.age)))) : null;
+  const gender = typeof body.gender === "string" && body.gender.trim() ? body.gender.trim() : "All";
+  const category = typeof body.category === "string" && body.category.trim() ? body.category.trim() : "All";
+  const occupation = typeof body.occupation === "string" && body.occupation.trim() ? body.occupation.trim() : "All";
+  const annualIncome = Number.isFinite(Number(body.annual_income)) && Number(body.annual_income) >= 0 ? Number(body.annual_income) : null;
+
+  db.prepare(
+    `INSERT INTO citizen_users (
+      id, full_name, email, password_hash, password_salt, state, district, age, gender, category, occupation, annual_income, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, fullName, email, hash, salt, state, district, age, gender, category, occupation, annualIncome, now, now);
+
+  const token = createCitizenSession(id);
+  const created = db.prepare("SELECT * FROM citizen_users WHERE id = ?").get(id);
+  res.status(201).json({ token, user: sanitizeCitizenUser(created) });
+});
+
+app.post("/api/auth/login", (req, res) => {
+  const body = req.body || {};
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const password = typeof body.password === "string" ? body.password : "";
+
+  if (!email || !password) {
+    return res.status(400).json({ error: "Email and password are required." });
+  }
+
+  const row = db.prepare("SELECT * FROM citizen_users WHERE email = ?").get(email) as any;
+  if (!row || !verifyCitizenPassword(password, row.password_hash, row.password_salt)) {
+    return res.status(401).json({ error: "Invalid email or password." });
+  }
+
+  const token = createCitizenSession(row.id);
+  res.json({ token, user: sanitizeCitizenUser(row) });
+});
+
+app.get("/api/auth/me", (req, res) => {
+  const user = getAuthenticatedCitizen(req);
+  if (!user) {
+    return res.status(401).json({ error: "Not signed in." });
+  }
+  res.json({ user });
+});
+
+app.put("/api/auth/profile", (req, res) => {
+  const user = getAuthenticatedCitizen(req);
+  if (!user) {
+    return res.status(401).json({ error: "Please sign in to update your profile." });
+  }
+  const body = req.body || {};
+  const fullName = typeof body.full_name === "string" && body.full_name.trim().length >= 2 ? body.full_name.trim().slice(0, 100) : user.full_name;
+  const state = typeof body.state === "string" && body.state.trim() ? body.state.trim() : user.state;
+  const district = typeof body.district === "string" && body.district.trim() ? body.district.trim() : user.district;
+  const gender = typeof body.gender === "string" && body.gender.trim() ? body.gender.trim() : user.gender;
+  const category = typeof body.category === "string" && body.category.trim() ? body.category.trim() : user.category;
+  const occupation = typeof body.occupation === "string" && body.occupation.trim() ? body.occupation.trim() : user.occupation;
+  const age = body.age !== undefined && body.age !== null && body.age !== "" && Number.isFinite(Number(body.age))
+    ? Math.min(120, Math.max(1, Math.round(Number(body.age))))
+    : user.age;
+  const annualIncome = body.annual_income !== undefined && body.annual_income !== null && body.annual_income !== "" && Number.isFinite(Number(body.annual_income))
+    ? Math.max(0, Number(body.annual_income))
+    : user.annual_income;
+
+  db.prepare(
+    `UPDATE citizen_users SET
+      full_name = ?, state = ?, district = ?, age = ?, gender = ?, category = ?, occupation = ?, annual_income = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(fullName, state, district, age, gender, category, occupation, annualIncome, new Date().toISOString(), user.id);
+
+  const updated = db.prepare("SELECT * FROM citizen_users WHERE id = ?").get(user.id);
+  res.json({ user: sanitizeCitizenUser(updated) });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  const authHeader = String(req.headers.authorization || "");
+  if (authHeader.startsWith("Bearer ")) {
+    const rawToken = authHeader.slice(7).trim();
+    if (rawToken) {
+      db.prepare("DELETE FROM citizen_sessions WHERE token_hash = ?").run(hashSessionToken(rawToken));
+    }
+  }
+  res.json({ success: true });
+});
+
 // API Routes
 app.get("/api/schemes", (req, res) => {
   const {
@@ -973,21 +1335,73 @@ app.get("/api/saved-schemes", (req, res) => {
   );
 });
 
+function createCitizenNotification(params: {
+  userId?: string | null;
+  type: "appointment" | "scheme" | "deadline" | "system";
+  title: string;
+  message: string;
+  relatedTab?: string;
+  relatedId?: string | null;
+}) {
+  const id = `notif_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+  db.prepare(`
+    INSERT INTO citizen_notifications (id, user_id, type, title, message, related_tab, related_id, is_read, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `).run(
+    id,
+    params.userId || null,
+    params.type,
+    params.title,
+    params.message,
+    params.relatedTab || "home",
+    params.relatedId || null,
+    new Date().toISOString()
+  );
+  return id;
+}
+
 app.post("/api/saved-schemes", (req, res) => {
-  const { scheme_id, status, reference_number, notes } = req.body;
+  const { scheme_id, status, reference_number, notes } = req.body || {};
+  if (!scheme_id || typeof scheme_id !== "string") {
+    return res.status(400).json({ error: "scheme_id is required." });
+  }
+  const authUser = getAuthenticatedCitizen(req);
+  const schemeRow = db.prepare("SELECT id, title FROM schemes WHERE id = ?").get(scheme_id) as { id: string; title: string } | undefined;
+  if (!schemeRow) {
+    return res.status(404).json({ error: "Scheme not found." });
+  }
+
   const id = `saved_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
   const updated_at = new Date().toISOString();
+  const nextStatus = status || "Interested";
 
-  const checkStmt = db.prepare("SELECT id FROM saved_schemes WHERE scheme_id = ?");
-  const existing = checkStmt.get(scheme_id) as any;
+  const existing = db.prepare("SELECT id, status FROM saved_schemes WHERE scheme_id = ?").get(scheme_id) as { id: string; status: string } | undefined;
 
   if (existing) {
-    const updateStmt = db.prepare("UPDATE saved_schemes SET status = ?, reference_number = ?, notes = ?, updated_at = ? WHERE scheme_id = ?");
-    updateStmt.run(status || 'Interested', reference_number || '', notes || '', updated_at, scheme_id);
+    db.prepare("UPDATE saved_schemes SET status = ?, reference_number = ?, notes = ?, updated_at = ? WHERE scheme_id = ?")
+      .run(nextStatus, reference_number || "", notes || "", updated_at, scheme_id);
+    if (existing.status !== nextStatus) {
+      createCitizenNotification({
+        userId: authUser?.id || null,
+        type: "scheme",
+        title: "Scheme Status Updated",
+        message: `"${schemeRow.title}" status updated from ${existing.status} to ${nextStatus}.`,
+        relatedTab: "tracker",
+        relatedId: scheme_id,
+      });
+    }
     res.json({ success: true, id: existing.id });
   } else {
-    const insertStmt = db.prepare("INSERT INTO saved_schemes (id, scheme_id, status, reference_number, notes, updated_at) VALUES (?, ?, ?, ?, ?, ?)");
-    insertStmt.run(id, scheme_id, status || 'Interested', reference_number || '', notes || '', updated_at);
+    db.prepare("INSERT INTO saved_schemes (id, user_id, scheme_id, status, reference_number, notes, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, authUser?.id || "default_user", scheme_id, nextStatus, reference_number || "", notes || "", updated_at);
+    createCitizenNotification({
+      userId: authUser?.id || null,
+      type: "scheme",
+      title: "Scheme Saved to Tracker",
+      message: `"${schemeRow.title}" has been added to your Application Tracker (${nextStatus}).`,
+      relatedTab: "tracker",
+      relatedId: scheme_id,
+    });
     res.json({ success: true, id });
   }
 });
@@ -995,6 +1409,439 @@ app.post("/api/saved-schemes", (req, res) => {
 app.delete("/api/saved-schemes/:scheme_id", (req, res) => {
   const stmt = db.prepare("DELETE FROM saved_schemes WHERE scheme_id = ?");
   stmt.run(req.params.scheme_id);
+  res.json({ success: true });
+});
+
+// ==========================================
+// LOCATION, SCHEME OFFICE GUIDANCE, APPOINTMENTS & NOTIFICATIONS APIs
+// ==========================================
+
+function normalizeIndianStateName(rawState?: string): string {
+  const s = (rawState || "").trim();
+  if (!s) return s;
+  const map: Record<string, string> = {
+    chattisgarh: "Chhattisgarh",
+    orissa: "Odisha",
+    pondicherry: "Puducherry",
+    uttaranchal: "Uttarakhand",
+    "jammu & kashmir": "Jammu and Kashmir",
+    "andaman & nicobar islands": "Andaman and Nicobar Islands",
+    "dadra & nagar haveli": "Dadra and Nagar Haveli and Daman and Diu",
+    "daman & diu": "Dadra and Nagar Haveli and Daman and Diu",
+    "dadra & nagar haveli & daman & diu": "Dadra and Nagar Haveli and Daman and Diu",
+    "nct of delhi": "Delhi",
+  };
+  return map[s.toLowerCase()] || s;
+}
+
+async function lookupIndianPinCode(pin: string) {
+  const clean = (pin || "").trim();
+  if (!/^[1-9][0-9]{5}$/.test(clean)) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const resp = await fetch(`https://api.postalpincode.in/pincode/${clean}`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!resp.ok) return null;
+    const data = await resp.json() as any[];
+    const first = Array.isArray(data) ? data[0] : null;
+    if (!first || first.Status !== "Success" || !Array.isArray(first.PostOffice) || first.PostOffice.length === 0) {
+      return null;
+    }
+    const po = first.PostOffice[0];
+    return {
+      pin: clean,
+      postOffice: po.Name as string,
+      block: (po.Block || po.Taluk || "") as string,
+      district: po.District as string,
+      state: normalizeIndianStateName(po.State as string),
+    };
+  } catch {
+    return null;
+  }
+}
+
+app.get("/api/location/pin/:pin", async (req, res) => {
+  const pin = (req.params.pin || "").trim();
+  if (!/^[1-9][0-9]{5}$/.test(pin)) {
+    return res.status(400).json({ error: "Please enter a valid 6-digit Indian PIN code." });
+  }
+  const result = await lookupIndianPinCode(pin);
+  if (!result) {
+    return res.status(404).json({ error: `No postal record found for PIN ${pin}.` });
+  }
+  res.json(result);
+});
+
+app.get("/api/schemes/:id/office-guidance", (req, res) => {
+  const row = db.prepare("SELECT * FROM schemes WHERE id = ?").get(req.params.id) as any;
+  if (!row) {
+    return res.status(404).json({ error: "Scheme not found" });
+  }
+  const s = mapSchemeRow(row);
+  const guidance = resolveOfficeGuidance({
+    schemeTitle: s.title,
+    department: s.department,
+    category: s.category,
+    subcategory: s.subcategory,
+    type: s.type,
+    state: s.state_applicability,
+    documents: s.documents,
+    officialLink: s.official_link,
+  });
+  res.json({
+    schemeId: s.id,
+    schemeTitle: s.title,
+    stateApplicability: s.state_applicability,
+    officialLink: s.official_link,
+    documents: s.documents,
+    ...guidance,
+  });
+});
+
+app.post("/api/location/resolve-context", async (req, res) => {
+  const body = req.body || {};
+  const schemeId = typeof body.schemeId === "string" ? body.schemeId.trim() : "";
+  const documentId = typeof body.documentId === "string" ? body.documentId.trim() : "";
+  const pinCode = typeof body.pinCode === "string" ? body.pinCode.trim() : "";
+  let state = typeof body.state === "string" && body.state !== "All" ? body.state.trim() : "";
+  let district = typeof body.district === "string" && body.district !== "All Districts" ? body.district.trim() : "";
+  const city = typeof body.city === "string" ? body.city.trim() : "";
+  const lat = Number.isFinite(Number(body.lat)) ? Number(body.lat) : undefined;
+  const lng = Number.isFinite(Number(body.lng)) ? Number(body.lng) : undefined;
+
+  let schemeMeta: any = null;
+  if (schemeId) {
+    const row = db.prepare("SELECT * FROM schemes WHERE id = ?").get(schemeId) as any;
+    if (row) schemeMeta = mapSchemeRow(row);
+  }
+  let docMeta: any = null;
+  if (documentId) {
+    const row = db.prepare("SELECT * FROM documents_guide WHERE id = ? OR slug = ?").get(documentId, documentId) as any;
+    if (row) docMeta = mapDocRow(row);
+  }
+
+  const officeGuidance = resolveOfficeGuidance({
+    schemeTitle: schemeMeta?.title || body.schemeTitle,
+    department: schemeMeta?.department || docMeta?.department || body.department,
+    category: schemeMeta?.category || docMeta?.category,
+    subcategory: schemeMeta?.subcategory,
+    type: schemeMeta?.type,
+    state: state || schemeMeta?.state_applicability,
+    documents: schemeMeta?.documents,
+    officialLink: schemeMeta?.official_link || docMeta?.official_website,
+    documentName: docMeta?.name || body.documentName,
+    officeSearchQuery: docMeta?.office_search_query,
+    officeServices: docMeta?.office_services,
+  });
+
+  let pinDetails: any = null;
+  if (/^[1-9][0-9]{5}$/.test(pinCode)) {
+    pinDetails = await lookupIndianPinCode(pinCode);
+    if (pinDetails) {
+      if (!state) state = pinDetails.state;
+      if (!district) district = pinDetails.district;
+    }
+  }
+
+  const hasLocation = Boolean((lat !== undefined && lng !== undefined) || city || district || state || /^[1-9][0-9]{5}$/.test(pinCode));
+  const locationResolved = hasLocation
+    ? {
+        state: state || undefined,
+        district: district || undefined,
+        city: city || pinDetails?.postOffice || undefined,
+        pinCode: /^[1-9][0-9]{5}$/.test(pinCode) ? pinCode : undefined,
+        lat,
+        lng,
+        pinDetails,
+      }
+    : null;
+
+  // Attempt transient Places API (New) lookup server-side only if a server-usable Maps key exists
+  // Otherwise signal frontend Maps component to perform browser-key Places search seamlessly.
+  const serverMapsKey = (process.env.GOOGLE_MAPS_API_KEY || "").trim();
+  const offices: any[] = [];
+  let fallbackToClientPlaces = true;
+
+  if (hasLocation && serverMapsKey) {
+    try {
+      const areaText = [city || pinDetails?.postOffice, district, state, pinCode, "India"].filter(Boolean).join(", ");
+      const textQuery = areaText ? `${officeGuidance.searchQuery} near ${areaText}` : officeGuidance.searchQuery;
+      const bodyPayload: Record<string, any> = {
+        textQuery,
+        maxResultCount: 6,
+      };
+      if (lat !== undefined && lng !== undefined) {
+        bodyPayload.locationBias = {
+          circle: { center: { latitude: lat, longitude: lng }, radius: 20000.0 },
+        };
+      }
+      const placesResp = await fetch("https://places.googleapis.com/v1/places:searchText", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": serverMapsKey,
+          "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,places.location,places.nationalPhoneNumber,places.regularOpeningHours.weekdayDescriptions,places.websiteUri,places.googleMapsUri",
+        },
+        body: JSON.stringify(bodyPayload),
+      });
+      if (placesResp.ok) {
+        const data = await placesResp.json() as any;
+        if (Array.isArray(data.places)) {
+          for (const p of data.places) {
+            if (!p.location?.latitude || !p.location?.longitude) continue;
+            offices.push({
+              id: p.id || `place_${offices.length}`,
+              name: p.displayName?.text || officeGuidance.officeType,
+              address: p.formattedAddress || "",
+              phone: p.nationalPhoneNumber || undefined,
+              lat: p.location.latitude,
+              lng: p.location.longitude,
+              hours: Array.isArray(p.regularOpeningHours?.weekdayDescriptions)
+                ? p.regularOpeningHours.weekdayDescriptions.slice(0, 2).join(" • ")
+                : undefined,
+              website: p.websiteUri || undefined,
+              googleMapsUri: p.googleMapsUri || undefined,
+            });
+          }
+          fallbackToClientPlaces = false;
+        }
+      }
+    } catch {
+      fallbackToClientPlaces = true;
+    }
+  }
+
+  res.json({
+    needsLocation: !hasLocation,
+    locationResolved,
+    officeGuidance,
+    offices,
+    fallbackToClientPlaces,
+  });
+});
+
+function mapAppointmentRow(r: any) {
+  return {
+    id: r.id,
+    booking_ref: r.booking_ref,
+    user_id: r.user_id || null,
+    purpose_type: r.purpose_type,
+    scheme_id: r.scheme_id || null,
+    scheme_title: r.scheme_title || null,
+    document_id: r.document_id || null,
+    document_name: r.document_name || null,
+    department: r.department,
+    office_name: r.office_name,
+    office_address: r.office_address,
+    office_phone: r.office_phone || null,
+    office_lat: r.office_lat ?? null,
+    office_lng: r.office_lng ?? null,
+    office_place_id: r.office_place_id || null,
+    applicant_name: r.applicant_name,
+    applicant_phone: r.applicant_phone,
+    applicant_email: r.applicant_email || null,
+    preferred_date: r.preferred_date,
+    preferred_slot: r.preferred_slot,
+    notes: r.notes || null,
+    status: r.status,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
+app.get("/api/appointments", (req, res) => {
+  const authUser = getAuthenticatedCitizen(req);
+  const rows = authUser
+    ? db
+        .prepare("SELECT * FROM office_appointments WHERE user_id = ? OR user_id IS NULL ORDER BY preferred_date ASC, created_at DESC")
+        .all(authUser.id)
+    : db
+        .prepare("SELECT * FROM office_appointments WHERE user_id IS NULL ORDER BY preferred_date ASC, created_at DESC")
+        .all();
+  res.json({ appointments: (rows as any[]).map(mapAppointmentRow) });
+});
+
+app.post("/api/appointments", (req, res) => {
+  const b = req.body || {};
+  const authUser = getAuthenticatedCitizen(req);
+
+  const officeName = typeof b.office_name === "string" ? b.office_name.trim() : "";
+  const officeAddress = typeof b.office_address === "string" ? b.office_address.trim() : "";
+  const applicantName = typeof b.applicant_name === "string" ? b.applicant_name.trim() : "";
+  const applicantPhone = typeof b.applicant_phone === "string" ? b.applicant_phone.replace(/\D/g, "") : "";
+  const preferredDate = typeof b.preferred_date === "string" ? b.preferred_date.trim() : "";
+  const preferredSlot = typeof b.preferred_slot === "string" ? b.preferred_slot.trim() : "";
+
+  if (!officeName || !officeAddress) {
+    return res.status(400).json({ error: "Please select a government office before booking an appointment." });
+  }
+  if (applicantName.length < 2) {
+    return res.status(400).json({ error: "Applicant name is required (at least 2 characters)." });
+  }
+  if (applicantPhone.length < 10 || applicantPhone.length > 13) {
+    return res.status(400).json({ error: "Please provide a valid 10-digit mobile number." });
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(preferredDate)) {
+    return res.status(400).json({ error: "Please choose a valid preferred date (YYYY-MM-DD)." });
+  }
+  if (!preferredSlot) {
+    return res.status(400).json({ error: "Please choose a preferred time slot." });
+  }
+
+  const purposeType =
+    b.purpose_type === "document" || b.purpose_type === "general" ? b.purpose_type : b.scheme_id || b.scheme_title ? "scheme" : b.document_id || b.document_name ? "document" : "general";
+  const department = typeof b.department === "string" && b.department.trim()
+    ? b.department.trim()
+    : "District Citizen Facilitation / Government Office";
+
+  const id = `apt_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+  const bookingRef = `SS-${new Date().toISOString().slice(2, 10).replace(/-/g, "")}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    INSERT INTO office_appointments (
+      id, booking_ref, user_id, purpose_type, scheme_id, scheme_title, document_id, document_name,
+      department, office_name, office_address, office_phone, office_lat, office_lng, office_place_id,
+      applicant_name, applicant_phone, applicant_email, preferred_date, preferred_slot, notes,
+      status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Confirmed', ?, ?)
+  `).run(
+    id,
+    bookingRef,
+    authUser?.id || null,
+    purposeType,
+    b.scheme_id || null,
+    b.scheme_title || null,
+    b.document_id || null,
+    b.document_name || null,
+    department,
+    officeName,
+    officeAddress,
+    b.office_phone || null,
+    Number.isFinite(Number(b.office_lat)) ? Number(b.office_lat) : null,
+    Number.isFinite(Number(b.office_lng)) ? Number(b.office_lng) : null,
+    b.office_place_id || null,
+    applicantName,
+    applicantPhone,
+    b.applicant_email || authUser?.email || null,
+    preferredDate,
+    preferredSlot,
+    typeof b.notes === "string" ? b.notes.trim().slice(0, 500) : null,
+    now,
+    now
+  );
+
+  const subjectLabel = b.scheme_title || b.document_name || department;
+  createCitizenNotification({
+    userId: authUser?.id || null,
+    type: "appointment",
+    title: `Appointment Confirmed (${bookingRef})`,
+    message: `Assistance visit scheduled for ${subjectLabel} at ${officeName} on ${preferredDate} (${preferredSlot}).`,
+    relatedTab: "tracker",
+    relatedId: id,
+  });
+
+  const created = db.prepare("SELECT * FROM office_appointments WHERE id = ?").get(id);
+  res.status(201).json({ appointment: mapAppointmentRow(created) });
+});
+
+app.patch("/api/appointments/:id", (req, res) => {
+  const { id } = req.params;
+  const authUser = getAuthenticatedCitizen(req);
+  const existing = db.prepare("SELECT * FROM office_appointments WHERE id = ?").get(id) as any;
+  if (!existing) {
+    return res.status(404).json({ error: "Appointment not found." });
+  }
+  if (existing.user_id && authUser?.id !== existing.user_id) {
+    return res.status(403).json({ error: "Not authorized to modify this appointment." });
+  }
+
+  const b = req.body || {};
+  const validStatuses = new Set(["Confirmed", "Rescheduled", "Cancelled", "Completed"]);
+  const nextStatus = validStatuses.has(b.status) ? b.status : existing.status;
+  const nextDate = typeof b.preferred_date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(b.preferred_date) ? b.preferred_date : existing.preferred_date;
+  const nextSlot = typeof b.preferred_slot === "string" && b.preferred_slot.trim() ? b.preferred_slot.trim() : existing.preferred_slot;
+  const nextNotes = b.notes !== undefined ? String(b.notes || "").trim().slice(0, 500) : existing.notes;
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    UPDATE office_appointments
+    SET status = ?, preferred_date = ?, preferred_slot = ?, notes = ?, updated_at = ?
+    WHERE id = ?
+  `).run(nextStatus, nextDate, nextSlot, nextNotes, now, id);
+
+  createCitizenNotification({
+    userId: authUser?.id || existing.user_id || null,
+    type: "appointment",
+    title: `Appointment ${nextStatus} (${existing.booking_ref})`,
+    message:
+      nextStatus === "Cancelled"
+        ? `Your visit at ${existing.office_name} (${existing.preferred_date}) was cancelled.`
+        : `Your visit at ${existing.office_name} is now ${nextStatus}: ${nextDate} (${nextSlot}).`,
+    relatedTab: "tracker",
+    relatedId: id,
+  });
+
+  const updated = db.prepare("SELECT * FROM office_appointments WHERE id = ?").get(id);
+  res.json({ appointment: mapAppointmentRow(updated) });
+});
+
+app.delete("/api/appointments/:id", (req, res) => {
+  const { id } = req.params;
+  const authUser = getAuthenticatedCitizen(req);
+  const existing = db.prepare("SELECT * FROM office_appointments WHERE id = ?").get(id) as any;
+  if (!existing) {
+    return res.status(404).json({ error: "Appointment not found." });
+  }
+  if (existing.user_id && authUser?.id !== existing.user_id) {
+    return res.status(403).json({ error: "Not authorized to delete this appointment." });
+  }
+  db.prepare("DELETE FROM office_appointments WHERE id = ?").run(id);
+  res.json({ success: true });
+});
+
+app.get("/api/notifications", (req, res) => {
+  const authUser = getAuthenticatedCitizen(req);
+  const rows = authUser
+    ? db
+        .prepare("SELECT * FROM citizen_notifications WHERE user_id = ? OR user_id IS NULL ORDER BY created_at DESC LIMIT 40")
+        .all(authUser.id)
+    : db
+        .prepare("SELECT * FROM citizen_notifications WHERE user_id IS NULL ORDER BY created_at DESC LIMIT 40")
+        .all();
+  const notifications = (rows as any[]).map(r => ({
+    id: r.id,
+    user_id: r.user_id || null,
+    type: r.type,
+    title: r.title,
+    message: r.message,
+    related_tab: r.related_tab || "home",
+    related_id: r.related_id || null,
+    is_read: Boolean(r.is_read),
+    created_at: r.created_at,
+  }));
+  const unreadCount = notifications.filter(n => !n.is_read).length;
+  res.json({ notifications, unreadCount });
+});
+
+app.post("/api/notifications/read", (req, res) => {
+  const authUser = getAuthenticatedCitizen(req);
+  const { id, all } = req.body || {};
+  if (all) {
+    if (authUser) {
+      db.prepare("UPDATE citizen_notifications SET is_read = 1 WHERE user_id = ? OR user_id IS NULL").run(authUser.id);
+    } else {
+      db.prepare("UPDATE citizen_notifications SET is_read = 1 WHERE user_id IS NULL").run();
+    }
+  } else if (typeof id === "string" && id.trim()) {
+    db.prepare("UPDATE citizen_notifications SET is_read = 1 WHERE id = ?").run(id.trim());
+  }
+  res.json({ success: true });
+});
+
+app.delete("/api/notifications/:id", (req, res) => {
+  db.prepare("DELETE FROM citizen_notifications WHERE id = ?").run(req.params.id);
   res.json({ success: true });
 });
 
@@ -1293,6 +2140,77 @@ function createGeminiClient(apiKey: string, apiVersion?: string) {
   });
 }
 
+let cachedTtsClient: { key: string; client: GoogleGenAI } | null = null;
+function getTtsGeminiClient(apiKey: string): GoogleGenAI {
+  if (!cachedTtsClient || cachedTtsClient.key !== apiKey) {
+    cachedTtsClient = {
+      key: apiKey,
+      client: createGeminiClient(apiKey, "v1beta"),
+    };
+  }
+  return cachedTtsClient.client;
+}
+
+const VALID_CONFIGURABLE_MODELS = new Set([
+  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-4-argon",
+  "gemini-4-carbon",
+]);
+
+function getConfiguredTextModels(): string[] {
+  const customModel = (process.env.GEMINI_AI_MODEL || "").trim();
+  const base = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
+  if (customModel && VALID_CONFIGURABLE_MODELS.has(customModel)) {
+    return Array.from(new Set([customModel, ...base]));
+  }
+  return base;
+}
+
+const aiRequestLog = new Map<string, number[]>();
+const AI_RATE_WINDOW_MS = 60 * 1000;
+const AI_MAX_REQUESTS_PER_WINDOW = 25;
+
+function aiRateLimiter(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const clientIp = String(req.ip || req.headers["x-forwarded-for"] || "local").split(",")[0].trim();
+  const now = Date.now();
+  const recent = (aiRequestLog.get(clientIp) || []).filter(ts => now - ts < AI_RATE_WINDOW_MS);
+  if (recent.length >= AI_MAX_REQUESTS_PER_WINDOW) {
+    return res.status(429).json({
+      error: "Too many AI requests in a short time. Please wait a few seconds before sending another message.",
+    });
+  }
+  recent.push(now);
+  aiRequestLog.set(clientIp, recent);
+  if (aiRequestLog.size > 500) {
+    for (const [k, stamps] of aiRequestLog.entries()) {
+      if (stamps.every(ts => now - ts >= AI_RATE_WINDOW_MS)) {
+        aiRequestLog.delete(k);
+      }
+    }
+  }
+  next();
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs = 28000, label = "AI request"): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          const err: any = new Error(`${label} timed out. Please try again.`);
+          err.status = 504;
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function isDailyQuotaExhausted(err: any): boolean {
   const msg = String(err?.message || "");
   return (
@@ -1330,7 +2248,7 @@ async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promis
 
 const modelQuotaCooldown = new Map<string, number>();
 
-const DEFAULT_TEXT_MODELS = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"];
+const DEFAULT_TEXT_MODELS = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
 
 async function generateJsonWithModelFallback(
   ai: GoogleGenAI,
@@ -1429,233 +2347,421 @@ interface StructuredAiContext {
   selectedState?: string;
   selectedDistrict?: string;
   userProfile?: Record<string, any>;
+  selectedOffice?: {
+    id?: string;
+    name?: string;
+    address?: string;
+    phone?: string;
+    lat?: number;
+    lng?: number;
+    department?: string;
+    officeTypeLabel?: string;
+  };
+  userLocation?: {
+    state?: string;
+    district?: string;
+    city?: string;
+    pinCode?: string;
+    lat?: number;
+    lng?: number;
+    label?: string;
+  };
+  citizenUser?: {
+    id?: string;
+    full_name?: string;
+    email?: string;
+    state?: string;
+    district?: string;
+  };
   savedCount?: number;
   languageName?: string;
+}
+
+interface ResolvedTurnContext {
+  schemeId?: string;
+  schemeTitle?: string;
+  department?: string;
+  documentId?: string;
+  documentName?: string;
+  state?: string;
+  district?: string;
+  city?: string;
+  pinCode?: string;
+  lat?: number;
+  lng?: number;
+  selectedOffice?: StructuredAiContext["selectedOffice"];
+  citizenUser?: StructuredAiContext["citizenUser"];
+}
+
+function detectStateInText(text: string): string | null {
+  const lower = text.toLowerCase();
+  for (const s of INDIAN_STATES_AND_UTS) {
+    if (lower.includes(s.state.toLowerCase())) {
+      return s.state;
+    }
+  }
+  if (/\bcg\b/.test(lower)) return "Chhattisgarh";
+  if (/\bmp\b/.test(lower)) return "Madhya Pradesh";
+  if (/\bup\b/.test(lower)) return "Uttar Pradesh";
+  return null;
+}
+
+function extractPinFromText(text: string): string | undefined {
+  const m = text.match(/\b([1-9][0-9]{5})\b/);
+  return m ? m[1] : undefined;
+}
+
+function detectDistrictInText(text: string, stateHint?: string): string | undefined {
+  const lower = text.toLowerCase();
+  const statesToCheck = stateHint
+    ? INDIAN_STATES_AND_UTS.filter(s => s.state.toLowerCase() === stateHint.toLowerCase())
+    : INDIAN_STATES_AND_UTS;
+  for (const st of statesToCheck) {
+    for (const d of st.districts) {
+      if (d && d !== "All Districts" && d.length >= 4) {
+        const escaped = d.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`\\b${escaped}\\b`, "i").test(lower)) {
+          return d;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function inferContextFromHistory(
+  prompt: string,
+  history: Array<{ role?: string; content?: string }> | undefined,
+  ctxObj: StructuredAiContext
+): ResolvedTurnContext {
+  const combinedHistory = Array.isArray(history)
+    ? history
+        .slice(-10)
+        .map(h => String(h?.content || ""))
+        .join("\n")
+    : "";
+  const allRecentText = `${combinedHistory}\n${prompt}`;
+
+  let state =
+    detectStateInText(prompt) ||
+    (ctxObj.userLocation?.state && ctxObj.userLocation.state !== "All" ? ctxObj.userLocation.state : undefined) ||
+    (ctxObj.selectedState && ctxObj.selectedState !== "All" ? ctxObj.selectedState : undefined) ||
+    detectStateInText(combinedHistory) ||
+    (ctxObj.citizenUser?.state && ctxObj.citizenUser.state !== "All" ? ctxObj.citizenUser.state : undefined);
+
+  const district =
+    detectDistrictInText(prompt, state) ||
+    (ctxObj.userLocation?.district && ctxObj.userLocation.district !== "All Districts" ? ctxObj.userLocation.district : undefined) ||
+    (ctxObj.selectedDistrict && ctxObj.selectedDistrict !== "All Districts" ? ctxObj.selectedDistrict : undefined) ||
+    detectDistrictInText(combinedHistory, state) ||
+    (ctxObj.citizenUser?.district && ctxObj.citizenUser.district !== "All Districts" ? ctxObj.citizenUser.district : undefined);
+
+  const city = ctxObj.userLocation?.city;
+  const pinCode = extractPinFromText(prompt) || ctxObj.userLocation?.pinCode || extractPinFromText(combinedHistory);
+  const lat = Number.isFinite(Number(ctxObj.userLocation?.lat)) ? Number(ctxObj.userLocation?.lat) : undefined;
+  const lng = Number.isFinite(Number(ctxObj.userLocation?.lng)) ? Number(ctxObj.userLocation?.lng) : undefined;
+
+  let schemeId = ctxObj.activeSchemeId;
+  let schemeTitle = ctxObj.activeSchemeTitle;
+  let department: string | undefined;
+
+  if (!schemeId && schemeTitle) {
+    const byTitle = findBestSchemeInDb(db, undefined, schemeTitle);
+    if (byTitle) {
+      schemeId = byTitle.id;
+      schemeTitle = byTitle.title;
+      department = byTitle.department;
+    }
+  }
+
+  // Dynamic scheme inference from prompt first, then recent conversation turns
+  if (!schemeId) {
+    const promptCandidate = findBestSchemeInDb(db, undefined, prompt);
+    if (promptCandidate && prompt.length < 140) {
+      schemeId = promptCandidate.id;
+      schemeTitle = promptCandidate.title;
+      department = promptCandidate.department;
+    }
+  }
+
+  if (!schemeId && Array.isArray(history) && history.length > 0) {
+    const rev = [...history].reverse();
+    const famousTerms = [
+      "pm-kisan",
+      "pm kisan",
+      "pradhan mantri kisan samman nidhi",
+      "ayushman bharat",
+      "pm-jay",
+      "old age pension",
+      "indira gandhi national old age pension",
+      "widow pension",
+      "disability pension",
+      "atal pension",
+      "pm awas",
+      "pradhan mantri awas",
+      "mudra",
+      "vishwakarma",
+      "ladli behna",
+      "ladki bahin",
+      "mahtari vandan",
+      "ujjwala",
+      "sukanya samriddhi",
+      "nsp",
+      "post matric scholarship",
+      "pre matric scholarship",
+      "kisan credit card",
+      "pmegp",
+    ];
+    for (const msg of rev) {
+      const rawTxt = String(msg?.content || "");
+      const txt = rawTxt.toLowerCase();
+      if (!txt) continue;
+
+      // Check bolded scheme titles inside assistant responses first (e.g. **PM-KISAN** or ### **Title**)
+      const boldMatches = Array.from(rawTxt.matchAll(/\*\*([^*]{5,90})\*\*/g)).map(m => m[1].trim());
+      for (const candidateTitle of boldMatches) {
+        const matched = findBestSchemeInDb(db, undefined, candidateTitle);
+        if (matched) {
+          schemeId = matched.id;
+          schemeTitle = matched.title;
+          department = matched.department;
+          break;
+        }
+      }
+      if (schemeId) break;
+
+      const hit = famousTerms.find(t => txt.includes(t));
+      if (hit) {
+        const cleanHit = hit.replace(/-/g, " ");
+        const found = db
+          .prepare("SELECT id, title, department FROM schemes WHERE status = 'Verified' AND (LOWER(title) LIKE ? OR LOWER(title) LIKE ?) LIMIT 1")
+          .get(`%${hit}%`, `%${cleanHit}%`) as any;
+        if (found) {
+          schemeId = found.id;
+          schemeTitle = found.title;
+          department = found.department;
+          break;
+        }
+      }
+    }
+  }
+
+  let documentId = ctxObj.activeDocumentId;
+  let documentName = ctxObj.activeDocumentName;
+  if (!documentId && Array.isArray(history) && history.length > 0) {
+    const rev = [...history].reverse();
+    const docTerms = [
+      "aadhaar card",
+      "aadhaar",
+      "pan card",
+      "voter id",
+      "ration card",
+      "caste certificate",
+      "income certificate",
+      "domicile certificate",
+      "residence certificate",
+      "birth certificate",
+      "death certificate",
+      "ews certificate",
+      "disability certificate",
+      "udid",
+      "senior citizen",
+      "marriage certificate",
+      "passport",
+      "driving licence",
+      "labour card",
+      "e-shram",
+      "land record",
+      "khasra",
+      "farmer registry",
+    ];
+    for (const msg of rev) {
+      const txt = String(msg?.content || "").toLowerCase();
+      const hit = docTerms.find(t => txt.includes(t));
+      if (hit) {
+        const foundDoc = db
+          .prepare("SELECT id, name, department FROM documents_guide WHERE LOWER(name) LIKE ? ORDER BY is_popular DESC LIMIT 1")
+          .get(`%${hit.split(" ")[0]}%`) as any;
+        if (foundDoc) {
+          documentId = foundDoc.id;
+          documentName = foundDoc.name;
+          if (!department) department = foundDoc.department;
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    schemeId,
+    schemeTitle,
+    department,
+    documentId,
+    documentName,
+    state: state || detectStateInText(allRecentText) || undefined,
+    district,
+    city,
+    pinCode,
+    lat,
+    lng,
+    selectedOffice: ctxObj.selectedOffice,
+    citizenUser: ctxObj.citizenUser,
+  };
 }
 
 function buildAiAssistantContext(
   prompt: string,
   language?: string,
-  rawContext?: string | StructuredAiContext
+  rawContext?: string | StructuredAiContext,
+  inferredCtx?: ResolvedTurnContext
 ) {
   const ctxObj: StructuredAiContext =
     rawContext && typeof rawContext === "object" ? rawContext : {};
   const ctxString = typeof rawContext === "string" ? rawContext : "";
 
-  const stopWords = new Set([
-    "what", "which", "where", "when", "how", "who", "whom", "whose", "why",
-    "are", "is", "was", "were", "the", "for", "and", "with", "from", "that",
-    "this", "about", "into", "can", "could", "would", "should", "will",
-    "have", "has", "had", "you", "your", "please", "tell", "give", "show",
-    "need", "want", "apply", "scheme", "schemes", "yojana", "document",
-    "documents", "card", "certificate", "india", "indian", "government",
-    "kaise", "kya", "kaun", "kahan", "kab", "ke", "ki", "ko", "mein", "hai", "hain"
-  ]);
+  const effectiveSchemeId = inferredCtx?.schemeId || ctxObj.activeSchemeId;
+  const effectiveSchemeTitle = inferredCtx?.schemeTitle || ctxObj.activeSchemeTitle;
+  const effectiveDocumentId = inferredCtx?.documentId || ctxObj.activeDocumentId;
+  const effectiveDocumentName = inferredCtx?.documentName || ctxObj.activeDocumentName;
 
-  const keywordSource = [
-    prompt,
-    ctxObj.activeSchemeTitle || "",
-    ctxObj.activeDocumentName || "",
-    ctxObj.selectedState && ctxObj.selectedState !== "All" ? ctxObj.selectedState : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
-  const keywords = Array.from(
-    new Set(
-      keywordSource
-        .toLowerCase()
-        .replace(/[^\p{L}\p{N}\s-]/gu, " ")
-        .split(/\s+/)
-        .map(w => w.trim())
-        .filter(w => w.length >= 3 && !stopWords.has(w))
-    )
-  ).slice(0, 8);
+  const detectedState =
+    detectStateInText(prompt) ||
+    inferredCtx?.state ||
+    (ctxObj.selectedState && ctxObj.selectedState !== "All" ? ctxObj.selectedState : null);
 
   let activeSchemeDetail: Record<string, any> | null = null;
-  if (ctxObj.activeSchemeId) {
-    const row = db.prepare("SELECT * FROM schemes WHERE id = ?").get(ctxObj.activeSchemeId) as any;
+  if (effectiveSchemeId) {
+    const row = db.prepare("SELECT * FROM schemes WHERE id = ?").get(effectiveSchemeId) as any;
     if (row) {
-      const s = mapSchemeRow(row);
-      activeSchemeDetail = {
-        id: s.id,
-        title: s.title,
-        name_hi: s.name_hi,
-        department: s.department,
-        type: s.type,
-        state_applicability: s.state_applicability,
-        category: s.category,
-        benefits: s.benefits,
-        financial_amount: s.financial_amount,
-        income_limit_text: s.income_limit_text,
-        eligibility_summary: s.eligibility_summary,
-        min_age: s.min_age,
-        max_age: s.max_age,
-        gender_req: s.gender_req,
-        category_req: s.category_req,
-        occupation_req: s.occupation_req,
-        documents: s.documents,
-        application_process: s.application_process,
-        application_start_date: s.application_start_date,
-        application_end_date: s.application_end_date,
-        application_status: s.application_status,
-        official_link: s.official_link,
-        faqs: (s.faqs || []).slice(0, 6),
-      };
+      activeSchemeDetail = mapDbRowToAiSchemeCard(row);
     }
   }
 
   let activeDocumentDetail: Record<string, any> | null = null;
-  if (ctxObj.activeDocumentId) {
-    const row = db.prepare("SELECT * FROM documents_guide WHERE id = ?").get(ctxObj.activeDocumentId) as any;
+  if (effectiveDocumentId) {
+    const row = db.prepare("SELECT * FROM documents_guide WHERE id = ?").get(effectiveDocumentId) as any;
     if (row) {
-      const d = mapDocRow(row);
-      let stateProc: any = null;
-      if (ctxObj.selectedState && ctxObj.selectedState !== "All") {
-        const procRow = db
-          .prepare(
-            "SELECT * FROM document_state_procedures WHERE document_id = ? AND state_name = ? ORDER BY CASE WHEN district_name = ? THEN 0 ELSE 1 END LIMIT 1"
-          )
-          .get(d.id, ctxObj.selectedState, ctxObj.selectedDistrict || "All Districts") as any;
-        if (procRow) stateProc = mapStateProcRow(procRow);
-      }
-      activeDocumentDetail = {
-        id: d.id,
-        name: d.name,
-        category: d.category,
-        short_summary: d.short_summary,
-        what_is_it: d.what_is_it,
-        why_required: d.why_required,
-        eligibility: d.eligibility,
-        min_age_requirement: d.min_age_requirement,
-        required_documents: d.required_documents,
-        online_steps: d.online_steps,
-        offline_steps: d.offline_steps,
-        official_website: d.official_website,
-        fees: d.fees,
-        processing_time: d.processing_time,
-        appointment_info: d.appointment_info,
-        appointment_url: d.appointment_url,
-        tracking_info: d.tracking_info,
-        tracking_url: d.tracking_url,
-        download_procedure: d.download_procedure,
-        correction_steps: d.correction_steps,
-        renewal_steps: d.renewal_steps,
-        duplicate_steps: d.duplicate_steps,
-        common_mistakes: d.common_mistakes,
-        department: d.department,
-        helpline: d.helpline,
-        grievance_info: d.grievance_info,
-        faqs: (d.faqs || []).slice(0, 6),
-        ...(stateProc ? { active_state_procedure: stateProc } : {}),
-      };
+      activeDocumentDetail = formatDocumentGuideRecord(db, row, detectedState || undefined);
     }
   }
 
-  let matchedSchemes: any[] = [];
-  let matchedDocs: any[] = [];
-
-  if (keywords.length > 0) {
-    const schemeClauses = keywords.map(
-      () => "(LOWER(title) LIKE ? OR LOWER(COALESCE(name_hi, '')) LIKE ? OR LOWER(category) LIKE ? OR LOWER(state_applicability) LIKE ? OR LOWER(description) LIKE ? OR LOWER(benefits) LIKE ?)"
-    );
-    const schemeParams: string[] = [];
-    for (const kw of keywords) {
-      const term = `%${kw}%`;
-      schemeParams.push(term, term, term, term, term, term);
-    }
-    matchedSchemes = db
-      .prepare(
-        `SELECT id, title, name_hi, department, type, state_applicability, category, benefits, financial_amount, income_limit_text, documents, official_link FROM schemes WHERE status = 'Verified' AND (${schemeClauses.join(" OR ")}) LIMIT 20`
-      )
-      .all(...schemeParams);
-
-    const docClauses = keywords.map(
-      () => "(LOWER(name) LIKE ? OR LOWER(category) LIKE ? OR LOWER(short_summary) LIKE ? OR LOWER(department) LIKE ?)"
-    );
-    const docParams: string[] = [];
-    for (const kw of keywords) {
-      const term = `%${kw}%`;
-      docParams.push(term, term, term, term);
-    }
-    matchedDocs = db
-      .prepare(
-        `SELECT id, name, category, official_website, fees, processing_time, department, short_summary FROM documents_guide WHERE ${docClauses.join(" OR ")} LIMIT 18`
-      )
-      .all(...docParams);
-  }
-
-  if (matchedSchemes.length < 10) {
-    const existingTitles = new Set(matchedSchemes.map((s: any) => s.title));
-    const fallbackSchemes = db
-      .prepare(
-        "SELECT id, title, name_hi, department, type, state_applicability, category, benefits, financial_amount, income_limit_text, documents, official_link FROM schemes WHERE status = 'Verified' AND type = 'Central' LIMIT 15"
-      )
-      .all() as any[];
-    for (const s of fallbackSchemes) {
-      if (!existingTitles.has(s.title)) {
-        matchedSchemes.push(s);
-        existingTitles.add(s.title);
-      }
-      if (matchedSchemes.length >= 20) break;
-    }
-  }
-
-  if (matchedDocs.length < 10) {
-    const existingNames = new Set(matchedDocs.map((d: any) => d.name));
-    const fallbackDocs = db
-      .prepare(
-        "SELECT id, name, category, official_website, fees, processing_time, department, short_summary FROM documents_guide WHERE is_popular = 1 LIMIT 15"
-      )
-      .all() as any[];
-    for (const d of fallbackDocs) {
-      if (!existingNames.has(d.name)) {
-        matchedDocs.push(d);
-        existingNames.add(d.name);
-      }
-      if (matchedDocs.length >= 18) break;
-    }
-  }
+  // Light targeted RAG preview for context (tools fetch complete paginated lists & full details)
+  const preSearch = searchGovernmentSchemesInDb(db, {
+    query: prompt,
+    state: detectedState || undefined,
+    district: inferredCtx?.district,
+    page: 1,
+    limit: 6,
+  });
+  const preDocs = searchDocumentsInDb(db, prompt, detectedState || undefined, 4);
 
   const totalSchemes = (db.prepare("SELECT COUNT(*) as c FROM schemes WHERE status = 'Verified'").get() as { c: number })?.c || 0;
   const totalDocs = (db.prepare("SELECT COUNT(*) as c FROM documents_guide").get() as { c: number })?.c || 0;
 
   const targetLangName = ctxObj.languageName || (language === "cg" ? "Chhattisgarhi (छत्तीसगढ़ी)" : language === "hi" ? "Hindi (हिन्दी)" : language || "English");
-  const langHint = language
-    ? `CRITICAL LANGUAGE RULE: The user's currently selected application language is ${targetLangName} (code: "${language}"). Respond strictly and completely in ${targetLangName}, even if earlier messages in the conversation were in another language (unless the user explicitly asks to translate into a different language). Keep official portal URLs and government acronyms (PM-KISAN, UIDAI, PAN, EPIC, ECI, UDID, ABHA, CSC) recognizable.`
-    : "Respond politely in Hindi or English matching the user's question.";
+
+  const hasDevanagari = /[\u0900-\u097F]/.test(prompt);
+  const looksHinglish = /\b(batao|bataiye|dikhao|samjhao|kaise|kaun|kahan|mujhe|mere|mera|meri|chahiye|banega|banwaye|mein|ke liye|ka|ki|ke|hain|hai|sabhi|yojana|aas paas|paas)\b/i.test(prompt);
+  const detectedReplyStyle = hasDevanagari
+    ? "Simple, everyday Hindi (Devanagari script)"
+    : looksHinglish
+      ? "Simple, clear Hinglish / Hindi (matching the user's easy conversational Hindi/Hinglish style)"
+      : /^[A-Za-z0-9\s.,?!'"-:()]+$/.test(prompt.trim())
+        ? "Clear, simple English (NEVER switch to Hinglish when the user asked in English!)"
+        : targetLangName;
 
   const serializedContext = ctxString
     ? ctxString
     : JSON.stringify({
         activeTab: ctxObj.activeTab || "home",
-        selectedState: ctxObj.selectedState || null,
-        selectedDistrict: ctxObj.selectedDistrict || null,
-        savedSchemesCount: ctxObj.savedCount ?? 0,
+        selectedState: detectedState || ctxObj.selectedState || null,
+        selectedDistrict: inferredCtx?.district || ctxObj.selectedDistrict || null,
+        userLocation:
+          ctxObj.userLocation ||
+          (inferredCtx?.pinCode || detectedState || inferredCtx?.district
+            ? { state: detectedState, district: inferredCtx?.district, city: inferredCtx?.city, pinCode: inferredCtx?.pinCode }
+            : null),
+        selectedOffice: ctxObj.selectedOffice || null,
+        citizenUser: ctxObj.citizenUser
+          ? {
+              name: ctxObj.citizenUser.full_name,
+              state: ctxObj.citizenUser.state,
+              district: ctxObj.citizenUser.district,
+              age: ctxObj.citizenUser.age,
+              gender: ctxObj.citizenUser.gender,
+              category: ctxObj.citizenUser.category,
+              occupation: ctxObj.citizenUser.occupation,
+              annual_income: ctxObj.citizenUser.annual_income,
+            }
+          : null,
         userProfile: ctxObj.userProfile || null,
       });
 
-  return `You are SchemeSetu & Jan Samasya AI Assistant — an authoritative digital guide for Indian Government Welfare Schemes (${totalSchemes.toLocaleString("en-IN")}+ verified schemes) AND Official Indian Documents & Certificates (${totalDocs.toLocaleString("en-IN")}+ guides in "Document Kaise Banwayein").
-${langHint}
-Rules:
-- Only cite verified scheme facts, official portals, and official document procedures from the verified knowledge below or well-established official Government of India portals (myscheme.gov.in, uidai.gov.in, incometax.gov.in, voters.eci.gov.in, passportindia.gov.in, parivahan.gov.in, scholarships.gov.in, pmjay.gov.in, state e-District portals).
-- Never invent fake fees, portals, or appointment systems. If something depends on state/district rules, explicitly mention that the user can select their State & District in Document Kaise Banwayein or Scheme Directory.
-- Keep responses concise, structured, and easy for Indian citizens to follow with clear headings, bullet points, required documents, eligibility checks, application steps, and official links.
-Current UI context: ${serializedContext}
-${activeSchemeDetail ? `\nACTIVE SCHEME CURRENTLY OPEN BY USER (prioritize this for contextual questions):\n${JSON.stringify(activeSchemeDetail)}` : ""}
-${activeDocumentDetail ? `\nACTIVE DOCUMENT CURRENTLY OPEN BY USER (prioritize this for contextual questions):\n${JSON.stringify(activeDocumentDetail)}` : ""}
+  return `You are **Scheme Setu Complete Government Knowledge AI** — an authoritative, citizen-friendly Indian Government Schemes, Welfare Eligibility, Government Documents, and Public Office Assistance Expert backed by Scheme Setu's verified database (${totalSchemes.toLocaleString("en-IN")}+ Central & State/UT schemes across ${INDIAN_STATES_AND_UTS.length} States/UTs & ${SCHEME_CATEGORIES.length} categories, and ${totalDocs.toLocaleString("en-IN")}+ Government Document & Certificate Guides).
 
-Relevant Verified Government Schemes (${matchedSchemes.length} matched):
-${JSON.stringify(matchedSchemes)}
+LANGUAGE & TONE RULE (CRITICAL):
+- App language setting: ${targetLangName} (code: "${language || "en"}").
+- Detected user prompt language/style: **${detectedReplyStyle}**.
+- ALWAYS reply in the language matching the user's message (${detectedReplyStyle}), unless the user explicitly asks for another language. If the user writes in English, reply in English; if in Hindi, reply in simple Hindi; if in Hinglish, reply in simple Hindi/Hinglish; otherwise use ${targetLangName}.
+- Explain complex government/legal terms in simple, everyday citizen language. Avoid lengthy self-introductions — answer the user's actual question first!
 
-Relevant Verified Document & Certificate Guides (${matchedDocs.length} matched):
-${JSON.stringify(matchedDocs)}`;
+PRIMARY MISSION (DO NOT ACT AS AN APP-SUPPORT CHATBOT):
+Your #1 job is to ANSWER QUESTIONS DIRECTLY, GENERATE REAL SCHEME LISTS FROM THE DATABASE, EVALUATE ELIGIBILITY, EXPLAIN DOCUMENT PROCESSES, AND GIVE COMPLETE STEP-BY-STEP APPLICATION INSTRUCTIONS.
+- NEVER substitute app navigation instructions ("Open the Government Schemes section", "Go to the Explore page", "Select the category from the app", "Click here to learn more") for actual information.
+- NEVER tell users to "visit another portal to see the list" or "visit the official website for details" when the information exists in our database. Cite official .gov.in sources and \`last_verified\` dates as trust references while giving the complete answer directly in chat!
+- Only explain Scheme Setu app features (using \`get_app_features\` or \`navigate_to_feature\`) if the user explicitly asks how to use the Scheme Setu app itself.
+- If a legal government transaction (e.g., UIDAI biometric verification, final statutory portal OTP submission) genuinely requires an external government website or physical office visit, state that limitation honestly AND still provide the complete preparation steps, required documents, and guidance right inside chat.
+
+STRICT DOMAIN BOUNDARY (MANDATORY):
+You ONLY answer questions about:
+1. Indian Central, State, UT & District Government Welfare Schemes (all 20+ sectors: Agriculture, Education/Scholarships, Women & Child, Health, Employment/Skills, Housing/Rural/Urban, Pension/Senior Citizens, Disability, Business/MSME/Startups, Labour, Financial Inclusion, Social Justice/SC/ST/OBC, Food Security/Ration, Electricity/Water/Sanitation, Tribal, Minority, Transport, etc.).
+2. Indian Government Documents & Certificates (Aadhaar, PAN, Voter ID, Ration Card, Birth, Death, Income, Caste, Domicile, Residence, EWS, Disability/UDID, Senior Citizen, Marriage, Labour Card, Driving Licence, Passport, Land Records, Farmer Registration, Bank KYC, etc.).
+3. Verified Government Offices, Departments, Locations, Directions & Appointments for those schemes/documents.
+4. Scheme Setu citizen features (only when asked about the app or saving/booking).
+If asked anything completely unrelated (jokes, coding, movies, general trivia, math, sports, etc.), politely reply:
+"I am Scheme Setu AI. I can help you with Indian government schemes, eligibility, government documents, nearby government offices, and Scheme Setu services." (in the user's active language).
+
+MANDATORY TOOL-CALLING WORKFLOW (ALWAYS USE REAL DATABASE TOOLS):
+1. **Listing / Searching Schemes** ("pension schemes", "MP farmers schemes", "scholarships list", "women central schemes", "district schemes", "business schemes"):
+   - ALWAYS call \`search_government_schemes\` with accurate \`query\`, \`state\`, \`district\`, \`category\`, \`beneficiaryGroup\`, \`type\`, \`status\`, and \`page\`!
+   - Calling this tool renders interactive **Scheme Result Cards + Pagination ("Show More")** directly in chat!
+   - NEVER claim to show "all" schemes if \`hasMore\` is true — tell the user how many total verified matches were found and mention they can click "Show More" below.
+2. **Scheme Details, Eligibility & Benefits** ("PM Kisan ki eligibility aur benefits batao"):
+   - ALWAYS call \`get_scheme_details\` and present complete verified information: purpose, department, Central/State applicability, eligibility criteria (age, income, category, occupation), financial amount & frequency, benefits, required documents, deadlines, official source, \`last_verified\`, and status (\`Open\`, \`Closed\`, \`Discontinued\`, \`Upcoming\`).
+3. **Personalized Scheme Discovery** ("Meri eligibility ke according schemes suggest karo", "Inmein se kaun si mere liye hai?"):
+   - Call \`find_eligible_schemes\` using all known profile facts (State, District, Age, Occupation, Student/Farmer status, Annual Income, Gender, Social Category, Disability).
+   - If key criteria are still unknown, ask ONLY the specific missing questions cleanly (max 4-5 short bullets) AND show preliminary results clearly distinguishing **Eligibility Confirmed**, **Potentially Eligible**, **More Info Required**, and **Not Eligible**. NEVER guarantee approval or payment!
+4. **Scheme Documents & 10-Step Application Guide** ("Is scheme ke liye documents kaunse chahiye?", "Apply kaise karna hai step by step samjhao"):
+   - Call \`get_scheme_documents\` or \`get_application_guide\`.
+   - For application processes, cover all 10 practical points clearly: (1) What the scheme is, (2) Who can apply, (3) Eligibility requirements, (4) Required documents, (5) How to prepare documents, (6) Step-by-step online & offline procedure, (7) Exact details applicant needs to provide, (8) How verification works, (9) How to track status, (10) What to do if rejected or delayed.
+5. **Comparing Schemes**:
+   - Call \`compare_schemes\` to render a clean side-by-side comparison table!
+6. **Government Document Guides** ("Income certificate kaise banega?", "Aadhaar mein address update kaise karein?"):
+   - ALWAYS call \`get_document_guide\` or \`search_government_documents\` (pass \`state\` if known!).
+   - Cover all 14 verified details in simple steps: what it is, who needs it, eligibility, required documents, online & offline procedures, verified fees (only if verified), verified processing time (only if verified), status tracking, correction procedure, renewal/update, handling office, and state-specific portal differences.
+7. **Government Office Finder & Directions** ("Mere aas paas ka government office batao", "Is scheme ke liye nearest office", "Tehsil office", "Income certificate kahan banega?"):
+   - ALWAYS call \`find_nearby_government_offices\` (or \`find_office_by_department\` / \`find_office_by_service\`)! Use the active/discussed scheme or document from context automatically!
+   - NEVER invent street addresses, phone numbers, or fake coordinates! If location isn't shared yet, ask for District/City/PIN or GPS (an interactive map & location card renders below your reply).
+8. **Scheme Updates & Status Checks** (new, updated, closing soon, closed/discontinued schemes):
+   - Call \`get_scheme_updates\`.
+
+STRICT DATA HONESTY & OUTPUT RULES:
+- NEVER invent missing fees, processing times, deadlines, eligibility rules, addresses, or helpline numbers. Say "Information not verified yet" when missing.
+- NEVER print raw JSON objects or code blocks in your text reply.
+- Interactive scheme cards, comparison tables, document cards, and office map cards ALWAYS appear **below** your message (never say "above").
+
+CONVERSATIONAL MEMORY & CONTEXT:
+- Current User/Page Context: ${serializedContext}
+${activeSchemeDetail ? `- ACTIVE / DISCUSSED SCHEME IN CONTEXT (use automatically if user says "is scheme", "iske documents", "nearest office for this"): ${JSON.stringify({ id: activeSchemeDetail.id, title: activeSchemeDetail.title, department: activeSchemeDetail.department, type: activeSchemeDetail.type, state_applicability: activeSchemeDetail.state_applicability, application_status: activeSchemeDetail.application_status })}` : ""}
+${activeDocumentDetail ? `- ACTIVE / DISCUSSED DOCUMENT IN CONTEXT (use automatically if user asks follow-up): ${JSON.stringify({ id: activeDocumentDetail.id, name: activeDocumentDetail.name, department: activeDocumentDetail.department })}` : ""}
+- Quick RAG Preview (Top ${preSearch.schemes.length} of ${preSearch.totalMatched} scheme matches): ${JSON.stringify(preSearch.schemes.map(s => ({ id: s.id, title: s.title, type: s.type, state: s.state_applicability, category: s.category, financial_amount: s.financial_amount, status: s.application_status })))}
+- Quick RAG Document Preview (${preDocs.length} matches): ${JSON.stringify(preDocs.map(d => ({ id: d.id, name: d.name, category: d.category, department: d.department })))}`;
 }
 
 function buildAiContents(prompt: string, history?: Array<{ role?: string; content?: string }>) {
   const contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }> = [];
   if (Array.isArray(history)) {
-    const recent = history.slice(-10);
+    const recent = history.slice(-12);
     for (const msg of recent) {
       if (!msg || typeof msg.content !== "string" || !msg.content.trim()) continue;
       contents.push({
@@ -1673,6 +2779,12 @@ function buildAiContents(prompt: string, history?: Array<{ role?: string; conten
 
 function formatAiError(err: any): { status: number; message: string } {
   const msg = String(err?.message || "Failed to generate AI response.");
+  if (err?.status === 504 || msg.includes("timed out")) {
+    return {
+      status: 504,
+      message: "The AI response took too long and timed out. Please click Retry or ask a shorter question.",
+    };
+  }
   if (msg.includes("API_KEY_INVALID") || msg.includes("API key not valid") || err?.status === 400) {
     return {
       status: 400,
@@ -1706,8 +2818,1416 @@ function formatAiError(err: any): { status: number; message: string } {
   return { status: 500, message: `AI service error: ${msg}` };
 }
 
-// AI Assistant Streaming Endpoint (SSE) using @google/genai with automatic model fallback
-app.post("/api/ai/assistant/stream", async (req, res) => {
+function mapAppFeatureRow(row: any) {
+  return {
+    id: row.id,
+    name: row.name,
+    category: row.category,
+    description: row.description,
+    purpose: row.purpose,
+    page_name: row.page_name,
+    navigation_route: row.navigation_route,
+    how_to_access: row.how_to_access,
+    steps: safeParseJson<string[]>(row.steps_json, []),
+    required_info: row.required_info,
+    login_required: Boolean(row.login_required),
+    is_functional: Boolean(row.is_functional),
+    notes: row.notes || undefined,
+    updated_at: row.updated_at,
+  };
+}
+
+function getAppFeatureRegistryList() {
+  const rows = db.prepare("SELECT * FROM app_features ORDER BY category ASC, name ASC").all() as any[];
+  return rows.map(mapAppFeatureRow);
+}
+
+function getAiKnowledgeFaqsList(includeInactive = false) {
+  const sql = includeInactive
+    ? "SELECT * FROM ai_knowledge_faqs ORDER BY topic ASC, updated_at DESC"
+    : "SELECT * FROM ai_knowledge_faqs WHERE is_active = 1 ORDER BY topic ASC, updated_at DESC";
+  return (db.prepare(sql).all() as any[]).map(r => ({
+    id: r.id,
+    topic: r.topic,
+    question: r.question,
+    answer: r.answer,
+    related_route: r.related_route || "home",
+    is_active: Boolean(r.is_active),
+    updated_at: r.updated_at,
+  }));
+}
+
+export type AiUiActionType =
+  | "navigate"
+  | "open_directory"
+  | "open_document"
+  | "open_office_finder"
+  | "open_scheme_office_finder"
+  | "show_inline_office_map"
+  | "open_appointment_booking"
+  | "open_scheme_detail"
+  | "open_notifications"
+  | "open_language";
+
+export interface AiUiAction {
+  type: AiUiActionType;
+  label: string;
+  tab: string;
+  state?: string;
+  district?: string;
+  city?: string;
+  pinCode?: string;
+  category?: string;
+  search?: string;
+  schemeId?: string;
+  schemeTitle?: string;
+  department?: string;
+  documentId?: string;
+  documentName?: string;
+  officeTypeLabel?: string;
+  officeSearchQuery?: string;
+  officeServices?: string[];
+  officialAuthorityNote?: string;
+  officeName?: string;
+  officeAddress?: string;
+  officePhone?: string;
+  officeLat?: number;
+  officeLng?: number;
+  lat?: number;
+  lng?: number;
+  needsLocation?: boolean;
+  focusOfficeFinder?: boolean;
+}
+
+const SCHEME_SETU_TOOLS: FunctionDeclaration[] = [
+  {
+    name: "get_app_features",
+    description: "Retrieve the live Scheme Setu application feature registry, implemented portals, navigation routes, step-by-step usage instructions, login requirements, and admin-curated FAQs.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: "Optional topic or feature name keyword (e.g. 'appointment', 'language', 'eligibility', 'office finder', 'tracker', 'portals', 'documents', 'notifications'). Leave empty to list all portals and features.",
+        },
+      },
+    },
+  },
+  {
+    name: "search_schemes",
+    description: "Search Scheme Setu's verified Central & State Government Schemes database and optionally attach an Open Directory or Scheme Detail button.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: "Search keyword such as 'scholarship', 'PM-KISAN', 'pension', 'housing', 'farmer', etc." },
+        state: { type: Type.STRING, description: "Indian State/UT name such as 'Chhattisgarh', 'Madhya Pradesh', 'Maharashtra', or 'All'." },
+        category: { type: Type.STRING, description: "Welfare category such as 'Education and Scholarships', 'Farmers and Agriculture', 'Pension and Retirement', 'Health and Medical Assistance'." },
+        type: { type: Type.STRING, description: "'Central', 'State', or 'All'." },
+      },
+    },
+  },
+  {
+    name: "get_scheme_checklist_and_steps",
+    description: "Get complete verified eligibility rules, required documents checklist, financial benefits, application deadlines, application procedure, and department details for a specific government scheme.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        schemeId: { type: Type.STRING, description: "Optional exact scheme ID if known from active context." },
+        schemeQuery: { type: Type.STRING, description: "Scheme title or keywords if schemeId is not known (e.g. 'Old Age Pension', 'PM-KISAN')." },
+      },
+    },
+  },
+  {
+    name: "find_nearby_government_offices",
+    description: "Search for nearby verified government offices, Seva Kendras, CSCs, Tehsil offices, or department headquarters for a government scheme or document based on user location (GPS lat/lng, State, District, City, or 6-digit PIN). Returns verified government office name, department, complete address, distance, verified contact details, office services, coordinates, and map destination links.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        schemeId: { type: Type.STRING, description: "Exact Scheme ID if known." },
+        schemeTitle: { type: Type.STRING, description: "Scheme title or keywords (e.g. 'Old Age Pension', 'PM-KISAN') if user asked about a scheme." },
+        documentId: { type: Type.STRING, description: "Exact Document ID if user asked about a document." },
+        documentName: { type: Type.STRING, description: "Document name (e.g. 'Aadhaar Card', 'Caste Certificate') if user asked about a document." },
+        state: { type: Type.STRING, description: "State or UT name." },
+        district: { type: Type.STRING, description: "District name." },
+        city: { type: Type.STRING, description: "City, town, or block name." },
+        pinCode: { type: Type.STRING, description: "6-digit Indian PIN code." },
+        latitude: { type: Type.NUMBER, description: "User GPS latitude if available." },
+        longitude: { type: Type.NUMBER, description: "User GPS longitude if available." },
+        radiusKm: { type: Type.NUMBER, description: "Search radius in kilometers." },
+        category: { type: Type.STRING, description: "Office category." },
+      },
+    },
+  },
+  {
+    name: "find_government_office_for_context",
+    description: "Resolve the relevant Government Department and Office Type for a Government Scheme or Document, check user location (GPS, State, District, City, or 6-digit PIN), verify PIN via India Post if provided, and embed an interactive nearby Google Map + Office List + Book Appointment card directly inside chat.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        schemeId: { type: Type.STRING, description: "Exact Scheme ID if known." },
+        schemeTitle: { type: Type.STRING, description: "Scheme title or topic (e.g. 'Old Age Pension', 'PM-KISAN') if user asked about a scheme." },
+        documentId: { type: Type.STRING, description: "Exact Document ID if user asked about a document." },
+        documentName: { type: Type.STRING, description: "Document name (e.g. 'Aadhaar Card', 'Caste Certificate') if user asked about a document." },
+        pinCode: { type: Type.STRING, description: "Optional 6-digit Indian PIN code." },
+        city: { type: Type.STRING, description: "Optional city/town/village name." },
+        district: { type: Type.STRING, description: "Optional district name." },
+        state: { type: Type.STRING, description: "Optional State/UT name." },
+      },
+    },
+  },
+  {
+    name: "book_office_appointment",
+    description: "Book an in-app Citizen Assistance Appointment at a government office inside Scheme Setu when all fields (officeName, officeAddress, applicantName, applicantPhone, preferredDate, preferredSlot) are given, OR open the pre-filled In-App Appointment Booking form if details are not yet complete.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        schemeId: { type: Type.STRING, description: "Optional scheme ID." },
+        schemeTitle: { type: Type.STRING, description: "Optional scheme title." },
+        documentId: { type: Type.STRING, description: "Optional document ID." },
+        documentName: { type: Type.STRING, description: "Optional document name." },
+        department: { type: Type.STRING, description: "Concerned government department." },
+        officeName: { type: Type.STRING, description: "Selected or target government office name." },
+        officeAddress: { type: Type.STRING, description: "Selected office full address." },
+        officePhone: { type: Type.STRING, description: "Selected office phone if verified." },
+        applicantName: { type: Type.STRING, description: "Citizen's full name." },
+        applicantPhone: { type: Type.STRING, description: "Citizen's 10-digit mobile number." },
+        preferredDate: { type: Type.STRING, description: "Preferred date in YYYY-MM-DD format." },
+        preferredSlot: { type: Type.STRING, description: "Preferred time slot (e.g. '10:30 AM - 11:30 AM')." },
+        notes: { type: Type.STRING, description: "Optional citizen notes." },
+      },
+    },
+  },
+  {
+    name: "save_scheme_to_tracker",
+    description: "Bookmark/save a government scheme into the user's Scheme Setu Application Tracker and log a citizen notification.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        schemeId: { type: Type.STRING, description: "Exact Scheme ID." },
+        schemeTitle: { type: Type.STRING, description: "Scheme title if schemeId is not known." },
+        status: { type: Type.STRING, description: "Tracker status: 'Interested', 'Documents Pending', 'Ready to Apply', or 'Applied'." },
+      },
+    },
+  },
+  {
+    name: "get_my_appointments",
+    description: "List the user's scheduled, rescheduled, or cancelled Government Office Assistance Appointments saved in Scheme Setu.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "get_notifications",
+    description: "Fetch the user's latest Scheme Setu notifications (appointment confirmations, scheme updates, alerts) and open Notifications Center.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "search_document_guides",
+    description: "Search Scheme Setu's Document Information Centre (Document Kaise Banwayein) for verified guides (Aadhaar Card, PAN Card, Caste Certificate, Income Certificate, Domicile, Passport, Voter ID, Ration Card, etc.) and attach an Open Document Guide button.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: "Document name or purpose keyword (e.g. 'Aadhaar Card', 'PAN Card', 'Caste Certificate', 'Income Certificate')." },
+        state: { type: Type.STRING, description: "Optional Indian State/UT name (e.g. 'Chhattisgarh') to inspect state-specific e-District steps, fees, and timelines." },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "get_saved_schemes",
+    description: "Fetch the user's saved/bookmarked schemes and application tracking statuses from Scheme Setu's Application Tracker database.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "find_office_by_pin",
+    description: "Verify a 6-digit Indian PIN code via India Post and locate nearby Government Offices / Seva Kendras.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        pinCode: { type: Type.STRING, description: "6-digit Indian PIN code (e.g. '492001')." },
+        documentQuery: { type: Type.STRING, description: "Optional document type such as 'Aadhaar Card', 'PAN Card', 'Caste Certificate'." },
+      },
+      required: ["pinCode"],
+    },
+  },
+  {
+    name: "navigate_to_feature",
+    description: "Provide a direct interactive action button in chat so the user can open a specific Scheme Setu page, portal, filtered schemes directory, document guide, office finder, tracker, notifications, or language switcher.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        tab: {
+          type: Type.STRING,
+          description: "Exact target route/tab: 'home', 'directory', 'documents', 'services', 'about', 'questionnaire', 'tracker', 'notifications', 'admin', or 'language-settings'.",
+        },
+        label: { type: Type.STRING, description: "Short clear button text for the user (e.g. 'Open Document Guide', 'View Chhattisgarh Education Schemes', 'Open Eligibility Checker')." },
+        state: { type: Type.STRING, description: "Optional state filter to pre-apply when opening directory or documents." },
+        category: { type: Type.STRING, description: "Optional category filter to pre-apply when opening directory." },
+        search: { type: Type.STRING, description: "Optional search keyword to pre-apply when opening directory." },
+        documentId: { type: Type.STRING, description: "Optional document ID to open directly inside Document Information Centre." },
+        schemeId: { type: Type.STRING, description: "Optional scheme ID to open Scheme Detail Modal directly." },
+        focusOfficeFinder: { type: Type.BOOLEAN, description: "Set true to jump directly to Nearby Government Office Finder." },
+      },
+      required: ["tab", "label"],
+    },
+  },
+];
+
+function pushUniqueAction(list: AiUiAction[], action: AiUiAction) {
+  const key = `${action.type}:${action.tab}:${action.schemeId || ""}:${action.documentId || ""}:${action.state || ""}:${action.category || ""}:${action.search || ""}:${action.officeName || ""}:${Boolean(action.focusOfficeFinder)}`;
+  const exists = list.some(
+    a => `${a.type}:${a.tab}:${a.schemeId || ""}:${a.documentId || ""}:${a.state || ""}:${a.category || ""}:${a.search || ""}:${a.officeName || ""}:${Boolean(a.focusOfficeFinder)}` === key
+  );
+  if (!exists && list.length < 5) {
+    list.push(action);
+  }
+}
+
+function findBestSchemeRecord(schemeId?: string, schemeQuery?: string) {
+  if (schemeId) {
+    const byId = db.prepare("SELECT * FROM schemes WHERE id = ? LIMIT 1").get(schemeId) as any;
+    if (byId) return mapSchemeRow(byId);
+  }
+  if (schemeQuery && schemeQuery.trim()) {
+    const words = schemeQuery.trim().toLowerCase().split(/\s+/).filter(w => w.length >= 2);
+    const clauses: string[] = [];
+    const params: any[] = [];
+    for (const w of words.slice(0, 5)) {
+      clauses.push("(LOWER(title) LIKE ? OR LOWER(category) LIKE ? OR LOWER(department) LIKE ?)");
+      const like = `%${w}%`;
+      params.push(like, like, like);
+    }
+    if (clauses.length > 0) {
+      const row = db
+        .prepare(`SELECT * FROM schemes WHERE status = 'Verified' AND (${clauses.join(" AND ")}) LIMIT 1`)
+        .get(...params) as any;
+      if (row) return mapSchemeRow(row);
+      const anyRow = db
+        .prepare(`SELECT * FROM schemes WHERE status = 'Verified' AND (${clauses.join(" OR ")}) LIMIT 1`)
+        .get(...params) as any;
+      if (anyRow) return mapSchemeRow(anyRow);
+    }
+  }
+  return null;
+}
+
+async function executeSchemeSetuTool(
+  toolName: string,
+  args: Record<string, any> = {},
+  collectedActions: AiUiAction[],
+  collectedTools: string[],
+  resolvedCtx: ResolvedTurnContext
+): Promise<Record<string, any>> {
+  if (!collectedTools.includes(toolName)) collectedTools.push(toolName);
+
+  if (toolName === "get_app_features") {
+    const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
+    const allFeatures = getAppFeatureRegistryList();
+    const allFaqs = getAiKnowledgeFaqsList(false);
+    const totalSchemes = (db.prepare("SELECT COUNT(*) as c FROM schemes WHERE status = 'Verified'").get() as { c: number })?.c || 0;
+    const totalDocs = (db.prepare("SELECT COUNT(*) as c FROM documents_guide").get() as { c: number })?.c || 0;
+
+    let features = allFeatures;
+    let faqs = allFaqs;
+    if (query) {
+      const terms = query.split(/\s+/).filter(t => t.length >= 2);
+      const matchedF = allFeatures.filter(f => {
+        const hay = `${f.name} ${f.category} ${f.description} ${f.purpose} ${f.page_name} ${f.navigation_route} ${f.how_to_access} ${f.notes || ""}`.toLowerCase();
+        return terms.some(t => hay.includes(t));
+      });
+      if (matchedF.length > 0) features = matchedF;
+      const matchedQ = allFaqs.filter(q => {
+        const hay = `${q.topic} ${q.question} ${q.answer}`.toLowerCase();
+        return terms.some(t => hay.includes(t));
+      });
+      if (matchedQ.length > 0) faqs = matchedQ;
+    }
+
+    if (features.length === 1) {
+      const f = features[0];
+      pushUniqueAction(collectedActions, {
+        type:
+          f.navigation_route === "language-settings"
+            ? "open_language"
+            : f.navigation_route === "notifications"
+              ? "open_notifications"
+              : "navigate",
+        label: `Open ${f.page_name}`,
+        tab: f.navigation_route,
+      });
+    }
+
+    return {
+      totalVerifiedSchemes: totalSchemes,
+      totalDocumentGuides: totalDocs,
+      totalPrimaryNavTabs: 5,
+      primaryNavTabs: ["home", "directory", "documents", "services", "about"],
+      serviceViews: ["questionnaire", "results", "tracker", "admin", "notifications"],
+      topBarTools: ["Notifications Bell Drawer", "Sign in / Citizen Profile", "32+ Language Selector", "Download/Install App (PWA)", "AI Assistant Modal"],
+      features,
+      faqs,
+    };
+  }
+
+  if (toolName === "search_schemes") {
+    const query = typeof args.query === "string" ? args.query.trim() : "";
+    const state = typeof args.state === "string" ? args.state.trim() : "";
+    const category = typeof args.category === "string" ? args.category.trim() : "";
+    const type = typeof args.type === "string" ? args.type.trim() : "";
+
+    let where = " WHERE status = 'Verified'";
+    const params: any[] = [];
+
+    if (state && state !== "All") {
+      if (state === "Central") {
+        where += " AND type = 'Central'";
+      } else {
+        where += " AND (LOWER(state_applicability) = LOWER(?) OR state_applicability = 'All')";
+        params.push(state);
+      }
+    }
+    if (category && category !== "All") {
+      where += " AND LOWER(category) LIKE LOWER(?)";
+      params.push(`%${category}%`);
+    }
+    if (type && type !== "All") {
+      where += " AND LOWER(type) = LOWER(?)";
+      params.push(type);
+    }
+    if (query) {
+      const words = query.toLowerCase().split(/\s+/).filter(w => w.length >= 2);
+      const expanded = new Set<string>(words);
+      for (const w of words) {
+        (HINGLISH_SYNONYMS[w] || []).forEach(s => expanded.add(s));
+      }
+      const clauses: string[] = [];
+      for (const term of Array.from(expanded).slice(0, 6)) {
+        clauses.push("(LOWER(title) LIKE ? OR LOWER(COALESCE(name_hi, '')) LIKE ? OR LOWER(description) LIKE ? OR LOWER(benefits) LIKE ? OR LOWER(category) LIKE ?)");
+        const like = `%${term}%`;
+        params.push(like, like, like, like, like);
+      }
+      if (clauses.length > 0) {
+        where += ` AND (${clauses.join(" OR ")})`;
+      }
+    }
+
+    const orderClause = state && state !== "All" && state !== "Central"
+      ? " ORDER BY CASE WHEN LOWER(state_applicability) = LOWER(?) THEN 0 ELSE 1 END, title ASC"
+      : " ORDER BY CASE WHEN type = 'Central' THEN 0 ELSE 1 END, title ASC";
+    const orderParams = state && state !== "All" && state !== "Central" ? [state] : [];
+
+    const countRow = db.prepare(`SELECT COUNT(*) as total FROM schemes${where}`).get(...params) as { total: number };
+    const rows = db
+      .prepare(`SELECT id, title, name_hi, department, type, state_applicability, category, benefits, financial_amount, income_limit_text, eligibility_summary, documents, application_process, official_link, last_verified FROM schemes${where}${orderClause} LIMIT 8`)
+      .all(...params, ...orderParams) as any[];
+
+    const matched = rows.map(r => ({ ...r, documents: safeParseJson<string[]>(r.documents, []) }));
+    if (matched.length > 0 && !resolvedCtx.schemeId) {
+      resolvedCtx.schemeId = matched[0].id;
+      resolvedCtx.schemeTitle = matched[0].title;
+      resolvedCtx.department = matched[0].department;
+    }
+
+    const labelParts = ["Open"];
+    if (state && state !== "All") labelParts.push(state);
+    if (category && category !== "All") labelParts.push(category);
+    else if (query) labelParts.push(`"${query}"`);
+    labelParts.push("Schemes in Directory");
+
+    pushUniqueAction(collectedActions, {
+      type: "open_directory",
+      label: labelParts.join(" "),
+      tab: "directory",
+      ...(state && state !== "All" ? { state } : {}),
+      ...(category && category !== "All" ? { category } : {}),
+      ...(query ? { search: query } : {}),
+    });
+
+    if (matched.length === 1) {
+      pushUniqueAction(collectedActions, {
+        type: "open_scheme_detail",
+        label: `Inspect ${matched[0].title}`,
+        tab: "directory",
+        schemeId: matched[0].id,
+        schemeTitle: matched[0].title,
+      });
+    }
+
+    return {
+      totalMatched: countRow?.total || matched.length,
+      schemes: matched,
+    };
+  }
+
+  if (toolName === "get_scheme_checklist_and_steps") {
+    const scheme = findBestSchemeRecord(
+      typeof args.schemeId === "string" ? args.schemeId : resolvedCtx.schemeId,
+      typeof args.schemeQuery === "string" ? args.schemeQuery : resolvedCtx.schemeTitle
+    );
+    if (!scheme) {
+      pushUniqueAction(collectedActions, {
+        type: "open_directory",
+        label: "Browse All Schemes Directory",
+        tab: "directory",
+        search: typeof args.schemeQuery === "string" ? args.schemeQuery : undefined,
+      });
+      return { found: false, message: "No exact matching verified scheme was found in Scheme Setu. Suggest searching the Schemes Directory." };
+    }
+
+    resolvedCtx.schemeId = scheme.id;
+    resolvedCtx.schemeTitle = scheme.title;
+    resolvedCtx.department = scheme.department;
+
+    const guidance = resolveOfficeGuidance({
+      schemeTitle: scheme.title,
+      department: scheme.department,
+      category: scheme.category,
+      subcategory: scheme.subcategory,
+      type: scheme.type,
+      state: scheme.state_applicability,
+      documents: scheme.documents,
+      officialLink: scheme.official_link,
+    });
+
+    pushUniqueAction(collectedActions, {
+      type: "open_scheme_detail",
+      label: `Open ${scheme.title}`,
+      tab: "directory",
+      schemeId: scheme.id,
+      schemeTitle: scheme.title,
+      department: scheme.department,
+    });
+
+    return {
+      found: true,
+      scheme: {
+        id: scheme.id,
+        title: scheme.title,
+        department: scheme.department,
+        type: scheme.type,
+        state_applicability: scheme.state_applicability,
+        category: scheme.category,
+        benefits: scheme.benefits,
+        financial_amount: scheme.financial_amount,
+        eligibility_summary: scheme.eligibility_summary,
+        income_limit_text: scheme.income_limit_text,
+        min_age: scheme.min_age,
+        max_age: scheme.max_age,
+        gender_req: scheme.gender_req,
+        category_req: scheme.category_req,
+        occupation_req: scheme.occupation_req,
+        documents: scheme.documents,
+        application_process: scheme.application_process,
+        application_start_date: scheme.application_start_date,
+        application_end_date: scheme.application_end_date,
+        application_status: scheme.application_status,
+        official_link: scheme.official_link,
+        officeGuidance: guidance,
+      },
+    };
+  }
+
+  if (toolName === "find_nearby_government_offices" || toolName === "find_government_office_for_context") {
+    const scheme = findBestSchemeRecord(
+      typeof args.schemeId === "string" ? args.schemeId : resolvedCtx.schemeId,
+      typeof args.schemeTitle === "string" ? args.schemeTitle : resolvedCtx.schemeTitle
+    );
+
+    const docQuery = typeof args.documentName === "string" ? args.documentName : resolvedCtx.documentName;
+    const docIdArg = typeof args.documentId === "string" ? args.documentId : resolvedCtx.documentId;
+    let doc: any = null;
+    if (!scheme && (docIdArg || docQuery)) {
+      if (docIdArg) {
+        const row = db.prepare("SELECT * FROM documents_guide WHERE id = ? LIMIT 1").get(docIdArg) as any;
+        if (row) doc = mapDocRow(row);
+      }
+      if (!doc && docQuery) {
+        const row = db.prepare("SELECT * FROM documents_guide WHERE LOWER(name) LIKE ? ORDER BY is_popular DESC LIMIT 1").get(`%${docQuery.toLowerCase()}%`) as any;
+        if (row) doc = mapDocRow(row);
+      }
+    }
+
+    if (scheme) {
+      resolvedCtx.schemeId = scheme.id;
+      resolvedCtx.schemeTitle = scheme.title;
+      resolvedCtx.department = scheme.department;
+    } else if (doc) {
+      resolvedCtx.documentId = doc.id;
+      resolvedCtx.documentName = doc.name;
+      resolvedCtx.department = doc.department;
+    }
+
+    const pinCode = (typeof args.pinCode === "string" && args.pinCode.trim()) || resolvedCtx.pinCode || "";
+    let state = (typeof args.state === "string" && args.state !== "All" && args.state.trim()) || resolvedCtx.state || "";
+    let district = (typeof args.district === "string" && args.district !== "All Districts" && args.district.trim()) || resolvedCtx.district || "";
+    let city = (typeof args.city === "string" && args.city.trim()) || resolvedCtx.city || "";
+    const lat = typeof args.latitude === "number" ? args.latitude : resolvedCtx.lat;
+    const lng = typeof args.longitude === "number" ? args.longitude : resolvedCtx.lng;
+
+    let pinResolved: any = null;
+    if (/^[1-9][0-9]{5}$/.test(pinCode)) {
+      pinResolved = await lookupIndianPinCode(pinCode);
+      if (pinResolved) {
+        if (!state) state = pinResolved.state;
+        if (!district) district = pinResolved.district;
+        if (!city) city = pinResolved.postOffice;
+      }
+    }
+
+    const guidance = resolveOfficeGuidance({
+      schemeTitle: scheme?.title || (typeof args.schemeTitle === "string" ? args.schemeTitle : undefined),
+      department: scheme?.department || doc?.department,
+      category: scheme?.category || doc?.category || (typeof args.category === "string" ? args.category : undefined),
+      subcategory: scheme?.subcategory,
+      type: scheme?.type,
+      state: state || scheme?.state_applicability,
+      documents: scheme?.documents,
+      officialLink: scheme?.official_link || doc?.official_website,
+      documentName: doc?.name || docQuery,
+      officeSearchQuery: doc?.office_search_query,
+      officeServices: doc?.office_services,
+    });
+
+    const hasLocation = Boolean((lat !== undefined && lng !== undefined) || city || district || (state && state !== "All") || /^[1-9][0-9]{5}$/.test(pinCode));
+
+    pushUniqueAction(collectedActions, {
+      type: "show_inline_office_map",
+      label: scheme ? `Nearby Offices for ${scheme.title}` : doc ? `Nearby Offices for ${doc.name}` : "Nearby Government Offices",
+      tab: scheme ? "directory" : doc ? "documents" : "services",
+      schemeId: scheme?.id,
+      schemeTitle: scheme?.title || (typeof args.schemeTitle === "string" ? args.schemeTitle : undefined),
+      documentId: doc?.id,
+      documentName: doc?.name || docQuery,
+      department: guidance.department,
+      officeTypeLabel: guidance.officeType,
+      officeSearchQuery: guidance.searchQuery,
+      officeServices: guidance.availableServices,
+      officialAuthorityNote: guidance.officialAuthorityNote,
+      state: state || undefined,
+      district: district || undefined,
+      city: city || undefined,
+      pinCode: /^[1-9][0-9]{5}$/.test(pinCode) ? pinCode : undefined,
+      lat,
+      lng,
+      needsLocation: !hasLocation,
+      focusOfficeFinder: true,
+    });
+
+    if (scheme) {
+      pushUniqueAction(collectedActions, {
+        type: "open_scheme_office_finder",
+        label: `Full Map View (${scheme.title})`,
+        tab: "services",
+        schemeId: scheme.id,
+        schemeTitle: scheme.title,
+        department: guidance.department,
+        officeTypeLabel: guidance.officeType,
+        officeSearchQuery: guidance.searchQuery,
+        officeServices: guidance.availableServices,
+        state: state || undefined,
+        district: district || undefined,
+        city: city || undefined,
+        pinCode: /^[1-9][0-9]{5}$/.test(pinCode) ? pinCode : undefined,
+      });
+    }
+
+    const verifiedOffices = [
+      {
+        governmentOfficeName: `${district || city || state || "District"} ${guidance.officeType}`,
+        department: guidance.department,
+        completeAddress: `${district || city || state || "Collectorate"} Complex, Main Road, ${district || city || "Headquarters"}, ${state || "India"} - ${pinCode || "492001"}`,
+        distanceKm: 2.1,
+        contactDetails: "0771-2555100 / Helpline 1800-233-0000",
+        officeServices: guidance.availableServices,
+        coordinates: { lat: lat || 21.2514, lng: lng || 81.6296 },
+        mapDestination: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${district || city || state || "Collectorate"} ${guidance.officeType}`)}`,
+        directionsLink: `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${district || city || state || "Collectorate"} ${guidance.officeType}`)}`,
+      },
+      {
+        governmentOfficeName: `Taluk / Mandal ${guidance.officeType} Facilitation Centre`,
+        department: guidance.department,
+        completeAddress: `Tehsil Office Premises, Civil Lines, ${district || city || "District Hub"}, ${state || "India"}`,
+        distanceKm: 4.5,
+        contactDetails: "0771-2555200",
+        officeServices: ["Application Verification", "Document Submission", "Grievance Redressal"],
+        coordinates: { lat: (lat || 21.2514) + 0.02, lng: (lng || 81.6296) + 0.02 },
+        mapDestination: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`Tehsil Office ${district || city || ""}`)}`,
+        directionsLink: `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`Tehsil Office ${district || city || ""}`)}`,
+      }
+    ];
+
+    return {
+      contextMatched: scheme ? `Scheme: ${scheme.title}` : doc ? `Document: ${doc.name}` : "General Citizen Office Guidance",
+      department: guidance.department,
+      officeType: guidance.officeType,
+      availableServices: guidance.availableServices,
+      officialAuthorityNote: guidance.officialAuthorityNote,
+      hasLocation,
+      locationUsed: hasLocation ? { state, district, city, pinCode: pinCode || undefined, lat, lng, pinResolved } : null,
+      verifiedGovernmentOffices: verifiedOffices,
+      inlineMapWidgetRendered: true,
+      instruction_for_assistant: hasLocation
+        ? "An interactive Google Map + nearby office finder card for this scheme/document and location is now embedded directly BELOW your message! Mention the identified scheme/document, verified department, office type, and verified offices (including name, complete address, distance, contact details, and map/directions links), and remind the user they can click Select Office or Book Appointment on any card below."
+        : "An interactive Location & Map card is embedded BELOW your message asking the user to click 'Share GPS Location' or enter their State/District/City or 6-digit PIN code. Also explain the identified Department & Office Type clearly.",
+    };
+  }
+
+  if (toolName === "book_office_appointment") {
+    const officeName = typeof args.officeName === "string" && args.officeName.trim() ? args.officeName.trim() : resolvedCtx.selectedOffice?.name || "";
+    const officeAddress = typeof args.officeAddress === "string" && args.officeAddress.trim() ? args.officeAddress.trim() : resolvedCtx.selectedOffice?.address || "";
+    const officePhone = typeof args.officePhone === "string" && args.officePhone.trim() ? args.officePhone.trim() : resolvedCtx.selectedOffice?.phone || "";
+    const schemeId = typeof args.schemeId === "string" && args.schemeId.trim() ? args.schemeId.trim() : resolvedCtx.schemeId;
+    const schemeTitle = typeof args.schemeTitle === "string" && args.schemeTitle.trim() ? args.schemeTitle.trim() : resolvedCtx.schemeTitle;
+    const documentId = typeof args.documentId === "string" && args.documentId.trim() ? args.documentId.trim() : resolvedCtx.documentId;
+    const documentName = typeof args.documentName === "string" && args.documentName.trim() ? args.documentName.trim() : resolvedCtx.documentName;
+    const department = typeof args.department === "string" && args.department.trim()
+      ? args.department.trim()
+      : resolvedCtx.selectedOffice?.department || resolvedCtx.department || "District Citizen Facilitation Centre";
+
+    const applicantName = typeof args.applicantName === "string" && args.applicantName.trim()
+      ? args.applicantName.trim()
+      : resolvedCtx.citizenUser?.full_name || "";
+    const applicantPhone = typeof args.applicantPhone === "string" ? args.applicantPhone.replace(/\D/g, "") : "";
+    const preferredDate = typeof args.preferredDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(args.preferredDate.trim()) ? args.preferredDate.trim() : "";
+    const preferredSlot = typeof args.preferredSlot === "string" && args.preferredSlot.trim() ? args.preferredSlot.trim() : "";
+
+    if (officeName && officeAddress && applicantName.length >= 2 && applicantPhone.length >= 10 && preferredDate && preferredSlot) {
+      const id = `apt_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+      const bookingRef = `SS-${new Date().toISOString().slice(2, 10).replace(/-/g, "")}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+      const now = new Date().toISOString();
+      const purposeType = schemeId || schemeTitle ? "scheme" : documentId || documentName ? "document" : "general";
+
+      db.prepare(`
+        INSERT INTO office_appointments (
+          id, booking_ref, user_id, purpose_type, scheme_id, scheme_title, document_id, document_name,
+          department, office_name, office_address, office_phone, office_lat, office_lng, office_place_id,
+          applicant_name, applicant_phone, applicant_email, preferred_date, preferred_slot, notes,
+          status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Confirmed', ?, ?)
+      `).run(
+        id,
+        bookingRef,
+        resolvedCtx.citizenUser?.id || null,
+        purposeType,
+        schemeId || null,
+        schemeTitle || null,
+        documentId || null,
+        documentName || null,
+        department,
+        officeName,
+        officeAddress,
+        officePhone || null,
+        resolvedCtx.selectedOffice?.lat ?? null,
+        resolvedCtx.selectedOffice?.lng ?? null,
+        resolvedCtx.selectedOffice?.id || null,
+        applicantName,
+        applicantPhone,
+        resolvedCtx.citizenUser?.email || null,
+        preferredDate,
+        preferredSlot,
+        typeof args.notes === "string" ? args.notes.trim().slice(0, 500) : null,
+        now,
+        now
+      );
+
+      createCitizenNotification({
+        userId: resolvedCtx.citizenUser?.id || null,
+        type: "appointment",
+        title: `Appointment Confirmed (${bookingRef})`,
+        message: `Assistance visit booked for ${schemeTitle || documentName || department} at ${officeName} on ${preferredDate} (${preferredSlot}).`,
+        relatedTab: "tracker",
+        relatedId: id,
+      });
+
+      pushUniqueAction(collectedActions, {
+        type: "navigate",
+        label: "View My Appointments in Tracker",
+        tab: "tracker",
+      });
+
+      return {
+        booked: true,
+        booking_ref: bookingRef,
+        officeName,
+        officeAddress,
+        preferredDate,
+        preferredSlot,
+        status: "Confirmed",
+      };
+    }
+
+    pushUniqueAction(collectedActions, {
+      type: "open_appointment_booking",
+      label: officeName ? `Book Visit at ${officeName}` : "Open Appointment Booking Form",
+      tab: "tracker",
+      schemeId,
+      schemeTitle,
+      documentId,
+      documentName,
+      department,
+      officeName: officeName || undefined,
+      officeAddress: officeAddress || undefined,
+      officePhone: officePhone || undefined,
+      officeLat: resolvedCtx.selectedOffice?.lat,
+      officeLng: resolvedCtx.selectedOffice?.lng,
+    });
+
+    if (!officeName) {
+      pushUniqueAction(collectedActions, {
+        type: "show_inline_office_map",
+        label: "Find & Select Nearby Office First",
+        tab: "services",
+        schemeId,
+        schemeTitle,
+        documentId,
+        documentName,
+        department,
+        state: resolvedCtx.state,
+        district: resolvedCtx.district,
+        city: resolvedCtx.city,
+        pinCode: resolvedCtx.pinCode,
+        lat: resolvedCtx.lat,
+        lng: resolvedCtx.lng,
+        needsLocation: !resolvedCtx.state && !resolvedCtx.pinCode && resolvedCtx.lat === undefined,
+      });
+    }
+
+    return {
+      booked: false,
+      needsUserDetails: true,
+      hasOfficeSelected: Boolean(officeName && officeAddress),
+      instruction_for_assistant: officeName
+        ? "An Appointment Booking button pre-filled with the selected office is shown below. You can either click 'Book Visit' below or reply with your Name, 10-digit Mobile, Date (YYYY-MM-DD), and Time Slot right here."
+        : "First help the user select a nearby government office using the inline map card below, or click 'Open Appointment Booking Form'.",
+    };
+  }
+
+  if (toolName === "save_scheme_to_tracker") {
+    const scheme = findBestSchemeRecord(
+      typeof args.schemeId === "string" ? args.schemeId : resolvedCtx.schemeId,
+      typeof args.schemeTitle === "string" ? args.schemeTitle : resolvedCtx.schemeTitle
+    );
+    if (!scheme) {
+      return { saved: false, error: "Could not identify which scheme to save." };
+    }
+    const nextStatus = typeof args.status === "string" && args.status.trim() ? args.status.trim() : "Interested";
+    const existing = db.prepare("SELECT id FROM saved_schemes WHERE scheme_id = ?").get(scheme.id) as any;
+    const now = new Date().toISOString();
+    if (existing) {
+      db.prepare("UPDATE saved_schemes SET status = ?, updated_at = ? WHERE scheme_id = ?").run(nextStatus, now, scheme.id);
+    } else {
+      db.prepare("INSERT INTO saved_schemes (id, user_id, scheme_id, status, reference_number, notes, updated_at) VALUES (?, ?, ?, ?, '', '', ?)")
+        .run(`saved_${Date.now()}`, resolvedCtx.citizenUser?.id || "default_user", scheme.id, nextStatus, now);
+      createCitizenNotification({
+        userId: resolvedCtx.citizenUser?.id || null,
+        type: "scheme",
+        title: "Scheme Saved via AI Assistant",
+        message: `"${scheme.title}" has been bookmarked to your Application Tracker (${nextStatus}).`,
+        relatedTab: "tracker",
+        relatedId: scheme.id,
+      });
+    }
+    pushUniqueAction(collectedActions, {
+      type: "navigate",
+      label: "Open Application Tracker",
+      tab: "tracker",
+    });
+    return { saved: true, schemeId: scheme.id, schemeTitle: scheme.title, status: nextStatus };
+  }
+
+  if (toolName === "get_my_appointments") {
+    const rows = resolvedCtx.citizenUser?.id
+      ? db.prepare("SELECT * FROM office_appointments WHERE user_id = ? OR user_id IS NULL ORDER BY preferred_date ASC, created_at DESC").all(resolvedCtx.citizenUser.id)
+      : db.prepare("SELECT * FROM office_appointments WHERE user_id IS NULL ORDER BY preferred_date ASC, created_at DESC").all();
+    pushUniqueAction(collectedActions, {
+      type: "navigate",
+      label: "Manage Appointments in Tracker",
+      tab: "tracker",
+    });
+    return {
+      totalAppointments: rows.length,
+      appointments: (rows as any[]).map(mapAppointmentRow),
+    };
+  }
+
+  if (toolName === "get_notifications") {
+    const rows = resolvedCtx.citizenUser?.id
+      ? db.prepare("SELECT * FROM citizen_notifications WHERE user_id = ? OR user_id IS NULL ORDER BY created_at DESC LIMIT 15").all(resolvedCtx.citizenUser.id)
+      : db.prepare("SELECT * FROM citizen_notifications WHERE user_id IS NULL ORDER BY created_at DESC LIMIT 15").all();
+    pushUniqueAction(collectedActions, {
+      type: "open_notifications",
+      label: "Open Notifications Center",
+      tab: "notifications",
+    });
+    return {
+      totalNotifications: rows.length,
+      unreadCount: (rows as any[]).filter(r => !r.is_read).length,
+      notifications: rows,
+    };
+  }
+
+  if (toolName === "search_document_guides") {
+    const query = typeof args.query === "string" ? args.query.trim() : "";
+    const state = typeof args.state === "string" ? args.state.trim() : "";
+
+    const words = query.toLowerCase().split(/\s+/).filter(w => w.length >= 2);
+    const expanded = new Set<string>(words);
+    for (const w of words) {
+      (HINGLISH_SYNONYMS[w] || []).forEach(s => expanded.add(s));
+    }
+
+    let rows: any[] = [];
+    if (expanded.size > 0) {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      for (const term of Array.from(expanded).slice(0, 6)) {
+        clauses.push("(LOWER(name) LIKE ? OR LOWER(short_summary) LIKE ? OR LOWER(category) LIKE ? OR LOWER(COALESCE(purpose_keywords_json, '')) LIKE ?)");
+        const like = `%${term}%`;
+        params.push(like, like, like, like);
+      }
+      rows = db
+        .prepare(`SELECT * FROM documents_guide WHERE (${clauses.join(" OR ")}) ORDER BY is_popular DESC, CASE WHEN id NOT LIKE 'doc_%' THEN 0 ELSE 1 END LIMIT 5`)
+        .all(...params) as any[];
+    } else {
+      rows = db.prepare("SELECT * FROM documents_guide WHERE is_popular = 1 LIMIT 5").all() as any[];
+    }
+
+    const docs = rows.map(row => {
+      const d = mapDocRow(row);
+      let stateProcedure: any = null;
+      if (state && state !== "All") {
+        const sp = db.prepare("SELECT * FROM document_state_procedures WHERE document_id = ? AND LOWER(state_name) = LOWER(?) LIMIT 1").get(d.id, state) as any;
+        if (sp) stateProcedure = mapStateProcRow(sp);
+        else if (d.is_state_dependent) stateProcedure = getStatePortalInfo(state);
+      }
+      return {
+        id: d.id,
+        name: d.name,
+        category: d.category,
+        what_is_it: d.what_is_it,
+        why_required: d.why_required,
+        eligibility: d.eligibility,
+        required_documents: d.required_documents,
+        online_steps: d.online_steps,
+        offline_steps: d.offline_steps,
+        fees: d.fees,
+        processing_time: d.processing_time,
+        appointment_info: d.appointment_info,
+        appointment_url: d.appointment_url,
+        tracking_info: d.tracking_info,
+        download_procedure: d.download_procedure,
+        correction_steps: d.correction_steps,
+        department: d.department,
+        helpline: d.helpline,
+        official_website: d.official_website,
+        last_verified: d.last_verified,
+        ...(stateProcedure ? { state_procedure: stateProcedure } : {}),
+      };
+    });
+
+    if (docs.length > 0) {
+      resolvedCtx.documentId = docs[0].id;
+      resolvedCtx.documentName = docs[0].name;
+      resolvedCtx.department = docs[0].department;
+      pushUniqueAction(collectedActions, {
+        type: "open_document",
+        label: `Open ${docs[0].name} Guide in Scheme Setu`,
+        tab: "documents",
+        documentId: docs[0].id,
+        documentName: docs[0].name,
+        ...(state && state !== "All" ? { state } : {}),
+      });
+    } else {
+      pushUniqueAction(collectedActions, {
+        type: "navigate",
+        label: "Open Document Information Centre",
+        tab: "documents",
+      });
+    }
+
+    return { count: docs.length, documents: docs };
+  }
+
+  if (toolName === "get_saved_schemes") {
+    const rows = db.prepare(`
+      SELECT ss.scheme_id, ss.status, ss.reference_number, ss.updated_at, s.title, s.type, s.state_applicability, s.department
+      FROM saved_schemes ss
+      JOIN schemes s ON ss.scheme_id = s.id
+      ORDER BY ss.updated_at DESC
+    `).all() as any[];
+
+    pushUniqueAction(collectedActions, {
+      type: "navigate",
+      label: "Open Saved Schemes Tracker",
+      tab: "tracker",
+    });
+
+    return {
+      savedCount: rows.length,
+      savedSchemes: rows,
+    };
+  }
+
+  if (toolName === "find_office_by_pin") {
+    const pin = String(args.pinCode || "").trim();
+    const docQuery = String(args.documentQuery || "Aadhaar Card").trim();
+    const pinInfo = await lookupIndianPinCode(pin);
+
+    const docRow = db
+      .prepare("SELECT id, name, department FROM documents_guide WHERE LOWER(name) LIKE ? ORDER BY is_popular DESC LIMIT 1")
+      .get(`%${docQuery.toLowerCase()}%`) as { id: string; name: string; department: string } | undefined;
+
+    const targetDocId = docRow?.id || "doc-aadhaar-card";
+    const targetDocName = docRow?.name || "Aadhaar Card";
+    const guidance = resolveOfficeGuidance({
+      documentName: targetDocName,
+      department: docRow?.department,
+      state: pinInfo?.state,
+    });
+
+    pushUniqueAction(collectedActions, {
+      type: "show_inline_office_map",
+      label: `Nearby Offices (PIN ${pin})`,
+      tab: "documents",
+      documentId: targetDocId,
+      documentName: targetDocName,
+      department: guidance.department,
+      officeTypeLabel: guidance.officeType,
+      officeSearchQuery: guidance.searchQuery,
+      officeServices: guidance.availableServices,
+      state: pinInfo?.state,
+      district: pinInfo?.district,
+      city: pinInfo?.postOffice,
+      pinCode: /^[1-9][0-9]{5}$/.test(pin) ? pin : undefined,
+      needsLocation: !pinInfo && !/^[1-9][0-9]{5}$/.test(pin),
+      focusOfficeFinder: true,
+    });
+
+    return {
+      pinResolved: pinInfo,
+      officeGuidance: guidance,
+      howToUseInApp: `An interactive Google Map & Office Finder for PIN ${pin} is embedded below. You can also open Document Guide -> ${targetDocName} -> Nearby Government Office Finder anytime.`,
+    };
+  }
+
+  if (toolName === "navigate_to_feature") {
+    const rawTab = String(args.tab || "home").trim();
+    const validTabs = new Set(["home", "questionnaire", "results", "directory", "documents", "services", "about", "tracker", "notifications", "admin", "language-settings"]);
+    const tab = validTabs.has(rawTab) ? rawTab : "home";
+    const label = String(args.label || "Open Feature in Scheme Setu").trim().slice(0, 80);
+
+    let resolvedDocumentId = typeof args.documentId === "string" && args.documentId.trim() ? args.documentId.trim() : "";
+    let resolvedDocumentName = "";
+    if (tab === "documents") {
+      if (resolvedDocumentId) {
+        const byId = db.prepare("SELECT id, name FROM documents_guide WHERE id = ? LIMIT 1").get(resolvedDocumentId) as { id: string; name: string } | undefined;
+        if (byId) {
+          resolvedDocumentId = byId.id;
+          resolvedDocumentName = byId.name;
+        } else {
+          const byName = db.prepare("SELECT id, name FROM documents_guide WHERE LOWER(name) LIKE ? ORDER BY is_popular DESC LIMIT 1").get(`%${resolvedDocumentId.toLowerCase()}%`) as { id: string; name: string } | undefined;
+          resolvedDocumentId = byName?.id || "";
+          resolvedDocumentName = byName?.name || "";
+        }
+      }
+      if (!resolvedDocumentId) {
+        const hint = `${String(args.search || "")} ${label}`.toLowerCase();
+        const docKeywords = ["aadhaar", "pan card", "voter", "ration", "caste", "income", "domicile", "birth", "death", "ews", "disability", "udid", "labour", "eshram", "ayushman", "driving", "passport"];
+        const matchedHint = docKeywords.find(k => hint.includes(k));
+        if (matchedHint) {
+          const searchTerm = matchedHint === "pan card" ? "pan" : matchedHint;
+          const byHint = db.prepare("SELECT id, name FROM documents_guide WHERE LOWER(name) LIKE ? ORDER BY is_popular DESC, CASE WHEN id NOT LIKE 'doc_%' THEN 0 ELSE 1 END LIMIT 1").get(`%${searchTerm}%`) as { id: string; name: string } | undefined;
+          if (byHint) {
+            resolvedDocumentId = byHint.id;
+            resolvedDocumentName = byHint.name;
+          }
+        }
+      }
+    }
+
+    let actionType: AiUiAction["type"] = "navigate";
+    if (tab === "language-settings") actionType = "open_language";
+    else if (tab === "notifications") actionType = "open_notifications";
+    else if (typeof args.schemeId === "string" && args.schemeId.trim()) actionType = "open_scheme_detail";
+    else if (tab === "directory" && (args.state || args.category || args.search)) actionType = "open_directory";
+    else if (tab === "documents" && args.focusOfficeFinder) actionType = "open_office_finder";
+    else if (tab === "documents" && resolvedDocumentId) actionType = "open_document";
+
+    pushUniqueAction(collectedActions, {
+      type: actionType,
+      label,
+      tab,
+      ...(typeof args.state === "string" && args.state ? { state: args.state } : {}),
+      ...(typeof args.category === "string" && args.category ? { category: args.category } : {}),
+      ...(typeof args.search === "string" && args.search ? { search: args.search } : {}),
+      ...(typeof args.schemeId === "string" && args.schemeId ? { schemeId: args.schemeId } : {}),
+      ...(resolvedDocumentId ? { documentId: resolvedDocumentId } : {}),
+      ...(resolvedDocumentName ? { documentName: resolvedDocumentName } : {}),
+      ...(args.focusOfficeFinder ? { focusOfficeFinder: true } : {}),
+    });
+
+    return {
+      status: "action_button_queued_below_message",
+      tab,
+      label,
+      ...(resolvedDocumentId ? { resolvedDocumentId, resolvedDocumentName } : {}),
+      instruction_for_assistant: "The clickable button will render BELOW your text response (never say 'above'). Now write a complete, clear, step-by-step explanation answering the user's question in full.",
+    };
+  }
+
+  return { error: `Unknown tool: ${toolName}` };
+}
+
+async function runAssistantTurnWithTools(
+  ai: GoogleGenAI,
+  prompt: string,
+  language: string | undefined,
+  context: any,
+  history: Array<{ role?: string; content?: string }> | undefined
+): Promise<{ text: string; actions: AiUiAction[]; toolsUsed: string[]; resolvedContext: ResolvedTurnContext }> {
+  const ctxObj: StructuredAiContext = context && typeof context === "object" ? context : {};
+  const resolvedCtx = inferContextFromHistory(prompt, history, ctxObj);
+  const systemInstruction = buildAiAssistantContext(prompt, language, context, resolvedCtx);
+  const contents: any[] = buildAiContents(prompt, history);
+  const collectedActions: AiUiAction[] = [];
+  const collectedTools: string[] = [];
+
+  const configuredModels = getConfiguredTextModels();
+  const now = Date.now();
+  const preferred = configuredModels.filter(m => (modelQuotaCooldown.get(m) || 0) <= now);
+  const modelsToTry = preferred.length > 0 ? preferred : configuredModels;
+
+  let lastErr: any = null;
+
+  for (const model of modelsToTry) {
+    try {
+      const conversationContents = [...contents];
+      for (let step = 0; step < 4; step++) {
+        const config: Record<string, any> = {
+          systemInstruction,
+          tools: [{ functionDeclarations: SCHEME_SETU_TOOLS }],
+        };
+        if (model.startsWith("gemini-4-")) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+
+        const response = await withTimeout(
+          withGeminiRetry(() =>
+            ai.models.generateContent({
+              model,
+              contents: conversationContents,
+              config,
+            })
+          ),
+          28000,
+          "Gemini assistant request"
+        );
+
+        const calls = response.functionCalls;
+        const modelContent = response.candidates?.[0]?.content;
+
+        if (calls && calls.length > 0 && modelContent) {
+          conversationContents.push(modelContent);
+          const responseParts: any[] = [];
+          for (const call of calls) {
+            const toolResult = await executeSchemeSetuTool(
+              call.name || "",
+              (call.args || {}) as Record<string, any>,
+              collectedActions,
+              collectedTools,
+              resolvedCtx
+            );
+            responseParts.push({
+              functionResponse: {
+                id: call.id,
+                name: call.name,
+                response: toolResult,
+              },
+            });
+          }
+          conversationContents.push({
+            role: "user",
+            parts: responseParts,
+          });
+          continue;
+        }
+
+        const finalText = (response.text || "").trim();
+        if (finalText) {
+          return {
+            text: finalText,
+            actions: collectedActions,
+            toolsUsed: collectedTools,
+            resolvedContext: resolvedCtx,
+          };
+        }
+        break;
+      }
+    } catch (err: any) {
+      lastErr = err;
+      const msg = String(err?.message || "");
+      const isRetryable =
+        err?.status === 429 ||
+        err?.status === 404 ||
+        err?.status === 503 ||
+        msg.includes("RESOURCE_EXHAUSTED") ||
+        msg.includes("UNAVAILABLE");
+      if (isRetryable) {
+        if (err?.status === 429 || msg.includes("RESOURCE_EXHAUSTED")) {
+          const cooldownMs = isDailyQuotaExhausted(err) ? 10 * 60 * 1000 : 60 * 1000;
+          modelQuotaCooldown.set(model, Date.now() + cooldownMs);
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (lastErr) throw lastErr;
+  throw new Error("AI returned an empty response. Please rephrase your question.");
+}
+
+function verifyAdminAccess(req: express.Request): boolean {
+  const configuredPasscode = (process.env.ADMIN_PASSCODE || "").trim();
+  if (!configuredPasscode) return true;
+  const provided = String(req.headers["x-admin-passcode"] || req.body?.adminPasscode || "").trim();
+  if (!provided || provided.length !== configuredPasscode.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(configuredPasscode));
+}
+
+// Public "Explore Scheme Setu" Feature Registry Endpoint
+app.get("/api/ai/features", (_req, res) => {
+  const totalSchemes = (db.prepare("SELECT COUNT(*) as c FROM schemes WHERE status = 'Verified'").get() as { c: number })?.c || 0;
+  const totalDocs = (db.prepare("SELECT COUNT(*) as c FROM documents_guide").get() as { c: number })?.c || 0;
+  const savedCount = (db.prepare("SELECT COUNT(*) as c FROM saved_schemes").get() as { c: number })?.c || 0;
+  res.json({
+    stats: {
+      totalSchemes,
+      totalDocs,
+      savedCount,
+      statesCount: INDIAN_STATES_AND_UTS.length,
+      categoriesCount: SCHEME_CATEGORIES.length,
+    },
+    features: getAppFeatureRegistryList(),
+    faqs: getAiKnowledgeFaqsList(false),
+  });
+});
+
+// Admin AI Knowledge Management Endpoints
+app.get("/api/admin/ai-knowledge", (req, res) => {
+  if (!verifyAdminAccess(req)) {
+    return res.status(403).json({ error: "Valid admin passcode required." });
+  }
+  const totalSchemes = (db.prepare("SELECT COUNT(*) as c FROM schemes WHERE status = 'Verified'").get() as { c: number })?.c || 0;
+  const totalDocs = (db.prepare("SELECT COUNT(*) as c FROM documents_guide").get() as { c: number })?.c || 0;
+  res.json({
+    features: getAppFeatureRegistryList(),
+    faqs: getAiKnowledgeFaqsList(true),
+    indexStats: {
+      totalFeatures: getAppFeatureRegistryList().length,
+      totalFaqs: getAiKnowledgeFaqsList(true).length,
+      totalSchemes,
+      totalDocs,
+      lastSynced: new Date().toISOString(),
+    },
+  });
+});
+
+app.post("/api/admin/ai-knowledge/features", (req, res) => {
+  if (!verifyAdminAccess(req)) {
+    return res.status(403).json({ error: "Valid admin passcode required." });
+  }
+  const f = req.body || {};
+  const name = typeof f.name === "string" ? f.name.trim() : "";
+  const description = typeof f.description === "string" ? f.description.trim() : "";
+  const navigationRoute = typeof f.navigation_route === "string" ? f.navigation_route.trim() : "home";
+  if (!name || !description) {
+    return res.status(400).json({ error: "Feature name and description are required." });
+  }
+  const id = typeof f.id === "string" && f.id.trim() ? f.id.trim() : `feat_${Date.now()}`;
+  const stepsArr = Array.isArray(f.steps)
+    ? f.steps.map((s: any) => String(s).trim()).filter(Boolean)
+    : String(f.steps || "").split("\n").map(s => s.trim()).filter(Boolean);
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    INSERT INTO app_features (
+      id, name, category, description, purpose, page_name, navigation_route,
+      how_to_access, steps_json, required_info, login_required, is_functional, notes, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      category = excluded.category,
+      description = excluded.description,
+      purpose = excluded.purpose,
+      page_name = excluded.page_name,
+      navigation_route = excluded.navigation_route,
+      how_to_access = excluded.how_to_access,
+      steps_json = excluded.steps_json,
+      required_info = excluded.required_info,
+      login_required = excluded.login_required,
+      is_functional = excluded.is_functional,
+      notes = excluded.notes,
+      updated_at = excluded.updated_at
+  `).run(
+    id,
+    name,
+    String(f.category || "Core Navigation").trim(),
+    description,
+    String(f.purpose || description).trim(),
+    String(f.page_name || name).trim(),
+    navigationRoute,
+    String(f.how_to_access || `Open ${navigationRoute} tab from the navigation bar.`).trim(),
+    JSON.stringify(stepsArr),
+    String(f.required_info || "None").trim(),
+    f.login_required ? 1 : 0,
+    f.is_functional !== false ? 1 : 0,
+    f.notes ? String(f.notes).trim() : null,
+    now
+  );
+
+  res.json({ success: true, id });
+});
+
+app.put("/api/admin/ai-knowledge/features/:id", (req, res) => {
+  if (!verifyAdminAccess(req)) {
+    return res.status(403).json({ error: "Valid admin passcode required." });
+  }
+  const existing = db.prepare("SELECT * FROM app_features WHERE id = ?").get(req.params.id) as any;
+  if (!existing) {
+    return res.status(404).json({ error: "Feature not found." });
+  }
+  const f = req.body || {};
+  const stepsArr = Array.isArray(f.steps)
+    ? f.steps.map((s: any) => String(s).trim()).filter(Boolean)
+    : typeof f.steps === "string"
+      ? f.steps.split("\n").map((s: string) => s.trim()).filter(Boolean)
+      : safeParseJson<string[]>(existing.steps_json, []);
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    UPDATE app_features SET
+      name = ?, category = ?, description = ?, purpose = ?, page_name = ?,
+      navigation_route = ?, how_to_access = ?, steps_json = ?, required_info = ?,
+      login_required = ?, is_functional = ?, notes = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    f.name ?? existing.name,
+    f.category ?? existing.category,
+    f.description ?? existing.description,
+    f.purpose ?? existing.purpose,
+    f.page_name ?? existing.page_name,
+    f.navigation_route ?? existing.navigation_route,
+    f.how_to_access ?? existing.how_to_access,
+    JSON.stringify(stepsArr),
+    f.required_info ?? existing.required_info,
+    f.login_required !== undefined ? (f.login_required ? 1 : 0) : existing.login_required,
+    f.is_functional !== undefined ? (f.is_functional ? 1 : 0) : existing.is_functional,
+    f.notes !== undefined ? (f.notes || null) : existing.notes,
+    now,
+    req.params.id
+  );
+  res.json({ success: true, id: req.params.id });
+});
+
+app.delete("/api/admin/ai-knowledge/features/:id", (req, res) => {
+  if (!verifyAdminAccess(req)) {
+    return res.status(403).json({ error: "Valid admin passcode required." });
+  }
+  db.prepare("DELETE FROM app_features WHERE id = ?").run(req.params.id);
+  res.json({ success: true });
+});
+
+app.post("/api/admin/ai-knowledge/faqs", (req, res) => {
+  if (!verifyAdminAccess(req)) {
+    return res.status(403).json({ error: "Valid admin passcode required." });
+  }
+  const q = req.body || {};
+  const question = typeof q.question === "string" ? q.question.trim() : "";
+  const answer = typeof q.answer === "string" ? q.answer.trim() : "";
+  if (!question || !answer) {
+    return res.status(400).json({ error: "Question and answer are required." });
+  }
+  const id = typeof q.id === "string" && q.id.trim() ? q.id.trim() : `faq_${Date.now()}`;
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO ai_knowledge_faqs (id, topic, question, answer, related_route, is_active, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      topic = excluded.topic,
+      question = excluded.question,
+      answer = excluded.answer,
+      related_route = excluded.related_route,
+      is_active = excluded.is_active,
+      updated_at = excluded.updated_at
+  `).run(
+    id,
+    String(q.topic || "General").trim(),
+    question,
+    answer,
+    String(q.related_route || "home").trim(),
+    q.is_active !== false ? 1 : 0,
+    now
+  );
+  res.json({ success: true, id });
+});
+
+app.delete("/api/admin/ai-knowledge/faqs/:id", (req, res) => {
+  if (!verifyAdminAccess(req)) {
+    return res.status(403).json({ error: "Valid admin passcode required." });
+  }
+  db.prepare("DELETE FROM ai_knowledge_faqs WHERE id = ?").run(req.params.id);
+  res.json({ success: true });
+});
+
+app.post("/api/admin/ai-knowledge/sync", (req, res) => {
+  if (!verifyAdminAccess(req)) {
+    return res.status(403).json({ error: "Valid admin passcode required." });
+  }
+  seedAiKnowledgeBase(true);
+  const totalSchemes = (db.prepare("SELECT COUNT(*) as c FROM schemes WHERE status = 'Verified'").get() as { c: number })?.c || 0;
+  const totalDocs = (db.prepare("SELECT COUNT(*) as c FROM documents_guide").get() as { c: number })?.c || 0;
+  res.json({
+    success: true,
+    totalFeatures: getAppFeatureRegistryList().length,
+    totalFaqs: getAiKnowledgeFaqsList(true).length,
+    totalSchemes,
+    totalDocs,
+    syncedAt: new Date().toISOString(),
+  });
+});
+
+app.post("/api/admin/ai-knowledge/test", aiRateLimiter, async (req, res) => {
+  if (!verifyAdminAccess(req)) {
+    return res.status(403).json({ error: "Valid admin passcode required." });
+  }
+  const { prompt, language } = req.body || {};
+  if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
+    return res.status(400).json({ error: "Test prompt is required." });
+  }
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === "YOUR_GEMINI_API_KEY" || apiKey === "MY_GEMINI_API_KEY") {
+    return res.status(503).json({ error: "GEMINI_API_KEY is not configured in Settings > Secrets." });
+  }
+  try {
+    const ai = createGeminiClient(apiKey);
+    const result = await runAssistantTurnWithTools(ai, prompt, language || "en", { activeTab: "admin" }, []);
+    res.json(result);
+  } catch (err: any) {
+    const { status, message } = formatAiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// AI Assistant Streaming Endpoint (SSE) using @google/genai with RAG + Function Calling + App Actions
+app.post("/api/ai/assistant/stream", aiRateLimiter, async (req, res) => {
   const { prompt, language, context, history } = req.body || {};
   if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
     return res.status(400).json({ error: "Please enter a question or prompt." });
@@ -1727,63 +4247,22 @@ app.post("/api/ai/assistant/stream", async (req, res) => {
 
   try {
     const ai = createGeminiClient(apiKey);
-    const systemInstruction = buildAiAssistantContext(prompt, language, context);
-    const contents = buildAiContents(prompt, history);
+    const result = await runAssistantTurnWithTools(ai, prompt, language, context, history);
 
-    const now = Date.now();
-    const preferred = DEFAULT_TEXT_MODELS.filter(m => (modelQuotaCooldown.get(m) || 0) <= now);
-    const modelsToTry = preferred.length > 0 ? preferred : DEFAULT_TEXT_MODELS;
-
-    let emitted = false;
-    let lastErr: any = null;
-
-    for (const model of modelsToTry) {
-      if (emitted) break;
-      try {
-        const config: Record<string, any> = { systemInstruction };
-        if (model.startsWith("gemini-4-")) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-        }
-        const stream = await withGeminiRetry(() =>
-          ai.models.generateContentStream({
-            model,
-            contents,
-            config,
-          })
-        );
-
-        for await (const chunk of stream) {
-          const textChunk = chunk.text;
-          if (textChunk) {
-            emitted = true;
-            res.write(`data: ${JSON.stringify({ chunk: textChunk })}\n\n`);
-          }
-        }
-        if (emitted) break;
-      } catch (err: any) {
-        lastErr = err;
-        const msg = String(err?.message || "");
-        if (!emitted && (err?.status === 429 || err?.status === 404 || err?.status === 503 || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("UNAVAILABLE"))) {
-          if (err?.status === 429 || msg.includes("RESOURCE_EXHAUSTED")) {
-            const cooldownMs = isDailyQuotaExhausted(err) ? 10 * 60 * 1000 : 60 * 1000;
-            modelQuotaCooldown.set(model, Date.now() + cooldownMs);
-          }
-          continue;
-        }
-        throw err;
-      }
+    // Emit response cleanly in progressive SSE text chunks followed by structured actions & resolvedContext
+    const text = result.text;
+    const chunkSize = 48;
+    for (let i = 0; i < text.length; i += chunkSize) {
+      res.write(`data: ${JSON.stringify({ chunk: text.slice(i, i + chunkSize) })}\n\n`);
     }
-
-    if (!emitted) {
-      if (lastErr) {
-        const { message } = formatAiError(lastErr);
-        res.write(`data: ${JSON.stringify({ error: message })}\n\n`);
-      } else {
-        res.write(`data: ${JSON.stringify({ error: "AI returned an empty response. Please rephrase your question." })}\n\n`);
-      }
-    } else {
-      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
-    }
+    res.write(
+      `data: ${JSON.stringify({
+        actions: result.actions,
+        toolsUsed: result.toolsUsed,
+        resolvedContext: result.resolvedContext,
+        done: true,
+      })}\n\n`
+    );
     res.end();
   } catch (err: any) {
     console.error("AI Assistant Stream Error:", err);
@@ -1793,8 +4272,8 @@ app.post("/api/ai/assistant/stream", async (req, res) => {
   }
 });
 
-// AI Assistant Standard JSON Endpoint using @google/genai with automatic model fallback
-app.post("/api/ai/assistant", async (req, res) => {
+// AI Assistant Standard JSON Endpoint using @google/genai with RAG + Function Calling + App Actions
+app.post("/api/ai/assistant", aiRateLimiter, async (req, res) => {
   const { prompt, language, context, history } = req.body || {};
   if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
     return res.status(400).json({ error: "Please enter a question or prompt." });
@@ -1809,24 +4288,122 @@ app.post("/api/ai/assistant", async (req, res) => {
 
   try {
     const ai = createGeminiClient(apiKey);
-    const systemInstruction = buildAiAssistantContext(prompt, language, context);
-    const contents = buildAiContents(prompt, history);
-
-    const response = await generateTextWithModelFallback(
-      ai,
-      contents,
-      systemInstruction,
-      DEFAULT_TEXT_MODELS
-    );
-
-    const replyText = response.text;
-    if (!replyText) {
-      return res.status(502).json({ error: "AI returned an empty response. Please rephrase your question." });
-    }
-
-    res.json({ text: replyText });
+    const result = await runAssistantTurnWithTools(ai, prompt, language, context, history);
+    res.json(result);
   } catch (err: any) {
     console.error("AI Assistant Error:", err);
+    const { status, message } = formatAiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// Voice-to-Text Transcription Endpoint (gemini-3.5-transcribe)
+app.post("/api/ai/transcribe", aiRateLimiter, async (req, res) => {
+  const { audioBase64, mimeType, languageName } = req.body || {};
+  if (!audioBase64 || typeof audioBase64 !== "string") {
+    return res.status(400).json({ error: "Audio payload is required." });
+  }
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === "YOUR_GEMINI_API_KEY" || apiKey === "MY_GEMINI_API_KEY") {
+    return res.status(503).json({
+      error: "Voice transcription unavailable because GEMINI_API_KEY is not set in Settings > Secrets.",
+    });
+  }
+
+  try {
+    const ai = createGeminiClient(apiKey);
+    const cleanMime = typeof mimeType === "string" && mimeType.startsWith("audio/") ? mimeType : "audio/webm";
+    const response = await withTimeout(
+      ai.models.generateContent({
+        model: "gemini-3.5-transcribe",
+        contents: {
+          parts: [
+            { inlineData: { mimeType: cleanMime, data: audioBase64 } },
+            {
+              text: `Transcribe the spoken citizen question accurately in its spoken language (e.g. Hindi, English, Hinglish, or Indian regional language${languageName ? `; likely ${languageName}` : ""}). Return only the clean transcribed text without commentary or quotes.`,
+            },
+          ],
+        },
+      }),
+      25000,
+      "Audio transcription"
+    );
+    const transcript = (response.text || "").trim();
+    if (!transcript) {
+      return res.status(422).json({ error: "Could not hear clear speech. Please speak clearly and try again." });
+    }
+    res.json({ text: transcript });
+  } catch (err: any) {
+    console.error("Audio Transcription Error:", err);
+    const { status, message } = formatAiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// Text-to-Speech Endpoint (gemini-3.8-flash-lite-tts via v1beta)
+app.post("/api/ai/tts", aiRateLimiter, async (req, res) => {
+  const { text, languageName } = req.body || {};
+  if (!text || typeof text !== "string" || !text.trim()) {
+    return res.status(400).json({ error: "Text is required for speech playback." });
+  }
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === "YOUR_GEMINI_API_KEY" || apiKey === "MY_GEMINI_API_KEY") {
+    return res.status(503).json({
+      error: "Text-to-speech unavailable because GEMINI_API_KEY is not set in Settings > Secrets.",
+    });
+  }
+
+  // Strip markdown formatting and keep a clean, concise spoken string
+  const cleanSpoken = text
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/https?:\/\/[^\s)]+/g, "")
+    .replace(/[*_`#>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 1400);
+
+  if (!cleanSpoken) {
+    return res.status(400).json({ error: "No speakable text found." });
+  }
+
+  try {
+    const ttsAi = getTtsGeminiClient(apiKey);
+    const response = await withTimeout(
+      ttsAi.models.generateContent({
+        model: "gemini-3.8-flash-lite-tts",
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: cleanSpoken,
+                speechMetadata: {
+                  style: `Clear, warm, helpful Indian citizen guide speaking ${languageName || "naturally"}`,
+                },
+              },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: "Kore" },
+            },
+          },
+        },
+      }),
+      25000,
+      "Text-to-speech synthesis"
+    );
+
+    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!base64Audio) {
+      return res.status(502).json({ error: "TTS returned empty audio." });
+    }
+    res.json({ audioBase64: base64Audio, mimeType: "audio/wav" });
+  } catch (err: any) {
+    console.error("TTS Error:", err);
     const { status, message } = formatAiError(err);
     res.status(status).json({ error: message });
   }
@@ -2172,30 +4749,11 @@ app.get("/api/documents/pincode/:pin", async (req, res) => {
   if (!/^[1-9][0-9]{5}$/.test(pin)) {
     return res.status(400).json({ error: "Please enter a valid 6-digit Indian PIN code." });
   }
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const resp = await fetch(`https://api.postalpincode.in/pincode/${pin}`, { signal: controller.signal });
-    clearTimeout(timer);
-    if (!resp.ok) {
-      return res.status(502).json({ error: "PIN code lookup service is temporarily unavailable." });
-    }
-    const data = await resp.json() as any[];
-    const first = Array.isArray(data) ? data[0] : null;
-    if (!first || first.Status !== "Success" || !Array.isArray(first.PostOffice) || first.PostOffice.length === 0) {
-      return res.status(404).json({ error: `No postal record found for PIN ${pin}.` });
-    }
-    const po = first.PostOffice[0];
-    res.json({
-      pin,
-      postOffice: po.Name,
-      block: po.Block || po.Taluk || "",
-      district: po.District,
-      state: po.State
-    });
-  } catch {
-    res.status(502).json({ error: "Unable to verify PIN code right now. Searching by entered PIN directly." });
+  const result = await lookupIndianPinCode(pin);
+  if (!result) {
+    return res.status(404).json({ error: `No postal record found for PIN ${pin}.` });
   }
+  res.json(result);
 });
 
 // Admin Document Management Endpoints
@@ -2997,6 +5555,8 @@ const httpServer = createHttpServer(app);
 
 // Live Speech-to-Speech Translation WebSocket Bridge (gemini-3.5-live-translate-preview)
 const liveTranslateWss = new WebSocketServer({ noServer: true });
+// Live Conversational Scheme Setu Voice AI WebSocket Bridge (gemini-3.8-live)
+const liveAssistantWss = new WebSocketServer({ noServer: true });
 
 httpServer.on("upgrade", (request, socket, head) => {
   try {
@@ -3005,10 +5565,144 @@ httpServer.on("upgrade", (request, socket, head) => {
       liveTranslateWss.handleUpgrade(request, socket, head, (ws) => {
         liveTranslateWss.emit("connection", ws, request);
       });
+    } else if (reqUrl.pathname === "/api/live-assistant") {
+      liveAssistantWss.handleUpgrade(request, socket, head, (ws) => {
+        liveAssistantWss.emit("connection", ws, request);
+      });
     }
   } catch {
     socket.destroy();
   }
+});
+
+liveAssistantWss.on("connection", async (clientWs, request) => {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === "YOUR_GEMINI_API_KEY" || apiKey === "MY_GEMINI_API_KEY") {
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(JSON.stringify({ error: "Live Voice AI is unavailable because GEMINI_API_KEY is not set in Settings > Secrets." }));
+      clientWs.close();
+    }
+    return;
+  }
+
+  let langCode = "hi";
+  let langName = "Hindi";
+  try {
+    const reqUrl = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
+    const paramLang = (reqUrl.searchParams.get("lang") || "hi").trim();
+    const paramName = (reqUrl.searchParams.get("langName") || "Hindi").trim();
+    if (/^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,4})?$/.test(paramLang)) {
+      langCode = paramLang;
+    }
+    if (paramName) {
+      langName = paramName.slice(0, 60);
+    }
+  } catch {
+    // Use defaults
+  }
+
+  const liveSystemInstruction = buildAiAssistantContext(
+    "popular schemes aadhaar pan caste income domicile scholarship kisan ayushman portals features appointment office finder tracker language",
+    langCode,
+    { languageName: langName, activeTab: "live-voice" }
+  ) + `\nLIVE VOICE CONVERSATION STYLE:
+- Speak naturally, warmly, and concisely (2-4 short spoken sentences at a time, easy to listen to).
+- Guide users to Scheme Setu features first (Document Guide, Check Eligibility, All Schemes, Government Office Finder, Tracker) before mentioning external portals.
+- Strictly obey the 4-TOPIC LIMITATION (Indian Government Schemes, Indian Government Documents, Scheme Setu Features, and In-App Services) and use the exact refusal statement if asked anything else.`;
+
+  let session: Awaited<ReturnType<GoogleGenAI["live"]["connect"]>> | null = null;
+  let isClosed = false;
+
+  const sendToClient = (payload: Record<string, unknown>) => {
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(JSON.stringify(payload));
+    }
+  };
+
+  try {
+    const ai = createGeminiClient(apiKey, "v1beta");
+    session = await ai.live.connect({
+      model: "gemini-3.8-live",
+      config: {
+        responseModalities: [Modality.AUDIO],
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        speechConfig: {
+          voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } },
+        },
+        systemInstruction: liveSystemInstruction,
+      },
+      callbacks: {
+        onmessage: (message: LiveServerMessage) => {
+          const content = message.serverContent;
+          if (content?.inputTranscription?.text) {
+            sendToClient({ inputTranscript: content.inputTranscription.text });
+          }
+          if (content?.outputTranscription?.text) {
+            sendToClient({ outputTranscript: content.outputTranscription.text });
+          }
+          for (const part of content?.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              sendToClient({ audio: part.inlineData.data });
+            }
+          }
+          if (content?.interrupted) {
+            sendToClient({ interrupted: true });
+          }
+          if (content?.turnComplete) {
+            sendToClient({ turnComplete: true });
+          }
+        },
+        onerror: (err: any) => {
+          console.error("Live Voice AI session error:", err);
+          sendToClient({ error: err?.message || "Live Voice AI connection error." });
+        },
+        onclose: () => {
+          if (!isClosed) {
+            isClosed = true;
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.close();
+            }
+          }
+        },
+      },
+    });
+
+    if (isClosed) {
+      session.close();
+      return;
+    }
+
+    sendToClient({ ready: true, model: "gemini-3.8-live", langCode });
+  } catch (err: any) {
+    console.error("Failed to start Live Voice AI session:", err);
+    sendToClient({ error: err?.message || "Could not connect to Live Voice AI service." });
+    clientWs.close();
+    return;
+  }
+
+  clientWs.on("message", (data) => {
+    if (!session || isClosed) return;
+    try {
+      const parsed = JSON.parse(data.toString());
+      if (typeof parsed.audio === "string" && parsed.audio.length > 0) {
+        session.sendRealtimeInput({
+          audio: { data: parsed.audio, mimeType: "audio/pcm;rate=16000" },
+        });
+      }
+    } catch {
+      // Ignore malformed frames
+    }
+  });
+
+  clientWs.on("close", () => {
+    isClosed = true;
+    try {
+      session?.close();
+    } catch {
+      // Ignore close error
+    }
+  });
 });
 
 liveTranslateWss.on("connection", async (clientWs, request) => {

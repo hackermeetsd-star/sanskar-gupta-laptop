@@ -1,12 +1,18 @@
 import React from 'react';
-import { Sparkles, Bookmark, FileText } from 'lucide-react';
+import { Bell, Sparkles, User } from 'lucide-react';
 import { LANGUAGES, t } from '../i18n';
+import { CitizenUser } from '../types';
+import { InstallPromptButton } from './InstallPromptButton';
 
 interface NavbarProps {
   activeTab: string;
   setActiveTab: (tab: string) => void;
   savedCount: number;
+  unreadNotificationsCount?: number;
+  citizenUser: CitizenUser | null;
+  onOpenAuth: () => void;
   onOpenAi: () => void;
+  onOpenNotifications?: () => void;
   language: string;
   setLanguage: (lang: string) => void;
 }
@@ -15,116 +21,127 @@ export const Navbar: React.FC<NavbarProps> = ({
   activeTab,
   setActiveTab,
   savedCount,
+  unreadNotificationsCount = 0,
+  citizenUser,
+  onOpenAuth,
   onOpenAi,
+  onOpenNotifications,
   language,
   setLanguage,
 }) => {
+  const isServicesActive =
+    activeTab === 'services' ||
+    activeTab === 'questionnaire' ||
+    activeTab === 'results' ||
+    activeTab === 'tracker';
+
+  const isAboutActive = activeTab === 'about' || activeTab === 'admin';
+
+  const navItems = [
+    { id: 'home', label: t('home', language) || 'Home', active: activeTab === 'home' },
+    { id: 'directory', label: t('governmentSchemesNav', language) || 'Government Schemes', active: activeTab === 'directory' },
+    { id: 'documents', label: t('documentsNav', language) || 'Documents', active: activeTab === 'documents' },
+    {
+      id: 'services',
+      label: t('citizenServicesNav', language) || 'Citizen Services',
+      active: isServicesActive,
+      count: savedCount > 0 ? savedCount : undefined,
+    },
+    { id: 'about', label: t('aboutNav', language) || 'About', active: isAboutActive },
+  ];
+
+  const userFirstName = citizenUser?.full_name?.trim().split(/\s+/)[0] || '';
+
   return (
-    <header className="no-print sticky top-0 z-50 bg-[#080808]/95 backdrop-blur-md border-b border-[#D4AF37]/25">
+    <header className="no-print sticky top-0 z-50 bg-[#080808]/95 backdrop-blur-md border-b border-[#D4AF37]/20">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-16 gap-4">
-          {/* Zone 1: Brand wordmark */}
-          <div
-            className="flex items-center gap-3 cursor-pointer shrink-0 group"
+          {/* Zone 1: Brand Logo & Wordmark */}
+          <button
+            type="button"
             onClick={() => setActiveTab('home')}
+            className="flex items-center gap-2.5 shrink-0 group text-left focus:outline-none"
           >
-            <div className="w-10 h-10 rounded-xl bg-[#171717] border border-[#D4AF37]/50 flex items-center justify-center shadow-sm group-hover:border-[#F5D76E] transition-colors overflow-hidden">
+            <div className="w-9 h-9 rounded-lg bg-[#171717] border border-[#D4AF37]/50 flex items-center justify-center group-hover:border-[#F5D76E] transition-colors overflow-hidden">
               <img
                 src="/assets/aistudio/DASHBOARD_2d2204b0.jpg"
-                alt="Titan Logo"
+                alt="SchemeSetu Logo"
+                referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
               />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-lg font-bold tracking-tight text-white">
-                  Scheme<span className="text-[#F5D76E]">Setu</span>
-                </span>
-                <span className="hidden sm:inline-block text-[10px] tracking-wider uppercase text-[#D4AF37] border border-[#D4AF37]/30 bg-[#171717] font-semibold px-1.5 py-0.5 rounded">
-                  Jan Samasya
-                </span>
-              </div>
-              <p className="text-[11px] text-[#B8B8B8] font-medium leading-tight">
-                {t('subtitle', language)}
-              </p>
-            </div>
-          </div>
+            <span className="text-lg font-display font-bold tracking-tight text-white whitespace-nowrap shrink-0">
+              Scheme<span className="text-[#F5D76E]">Setu</span>
+            </span>
+          </button>
 
-          {/* Zone 2: Navigation Links */}
-          <nav aria-label="Primary navigation" className="hidden lg:flex items-center gap-5 text-sm font-medium text-[#B8B8B8]">
-            <button
-              onClick={() => setActiveTab('home')}
-              className={`transition-colors whitespace-nowrap shrink-0 py-1 hover:text-white ${
-                activeTab === 'home' ? 'text-[#F5D76E] font-semibold border-b-2 border-[#D4AF37]' : ''
-              }`}
-            >
-              {t('home', language)}
-            </button>
-            <button
-              onClick={() => setActiveTab('questionnaire')}
-              className={`transition-colors whitespace-nowrap shrink-0 py-1 hover:text-white ${
-                activeTab === 'questionnaire' ? 'text-[#F5D76E] font-semibold border-b-2 border-[#D4AF37]' : ''
-              }`}
-            >
-              {t('checkEligibility', language)}
-            </button>
-            <button
-              onClick={() => setActiveTab('directory')}
-              className={`transition-colors whitespace-nowrap shrink-0 py-1 hover:text-white ${
-                activeTab === 'directory' ? 'text-[#F5D76E] font-semibold border-b-2 border-[#D4AF37]' : ''
-              }`}
-            >
-              {t('allSchemes', language)}
-            </button>
-            <button
-              onClick={() => setActiveTab('documents')}
-              className={`transition-colors whitespace-nowrap shrink-0 py-1 hover:text-white flex items-center gap-1.5 ${
-                activeTab === 'documents' ? 'text-[#F5D76E] font-semibold border-b-2 border-[#D4AF37]' : ''
-              }`}
-            >
-              <FileText className="w-4 h-4 text-[#D4AF37]" aria-hidden="true" />
-              <span>{t('documentGuide', language)}</span>
-            </button>
-            <button
-              onClick={() => setActiveTab('tracker')}
-              className={`transition-colors whitespace-nowrap shrink-0 py-1 hover:text-white flex items-center gap-1.5 ${
-                activeTab === 'tracker' ? 'text-[#F5D76E] font-semibold border-b-2 border-[#D4AF37]' : ''
-              }`}
-            >
-              <Bookmark className="w-4 h-4 text-[#D4AF37]" aria-hidden="true" />
-              <span>{t('tracker', language)}</span>
-              {savedCount > 0 && (
-                <span className="bg-[#D4AF37]/20 text-[#F5D76E] border border-[#D4AF37]/40 text-xs px-1.5 py-0.2 rounded font-mono font-bold">
-                  {savedCount}
-                </span>
-              )}
-            </button>
-            <button
-              onClick={() => setActiveTab('admin')}
-              className={`transition-colors whitespace-nowrap shrink-0 py-1 hover:text-white ${
-                activeTab === 'admin' ? 'text-[#F5D76E] font-semibold border-b-2 border-[#D4AF37]' : ''
-              }`}
-            >
-              {t('admin', language)}
-            </button>
+          {/* Zone 2: Clean 5-Item Primary Navigation */}
+          <nav
+            aria-label="Primary navigation"
+            className="hidden lg:flex items-center gap-6 text-[13px] font-medium text-[#B8B8B8]"
+          >
+            {navItems.map(item => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`relative py-5 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 hover:text-white ${
+                  item.active ? 'text-[#F5D76E] font-semibold' : ''
+                }`}
+              >
+                <span>{item.label}</span>
+                {item.count !== undefined && (
+                  <span className="text-[11px] font-mono font-bold text-[#D4AF37] tabular-nums">
+                    ({item.count})
+                  </span>
+                )}
+                {item.active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-x-0 bottom-0 h-[2px] bg-[#D4AF37]"
+                  />
+                )}
+              </button>
+            ))}
           </nav>
 
-          {/* Zone 3: Primary Actions & 30+ Languages Selector */}
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          {/* Zone 3: Language Selector, Notifications, AI Entry, Install & Sign In / Profile */}
+          <div className="flex items-center gap-2 shrink-0">
+            <InstallPromptButton />
+
+            {onOpenNotifications && (
+              <button
+                type="button"
+                onClick={onOpenNotifications}
+                aria-label={`Notifications${unreadNotificationsCount > 0 ? ` (${unreadNotificationsCount} unread)` : ''}`}
+                title="Notifications & Appointments"
+                className="relative p-2 rounded-lg bg-[#141414] hover:bg-[#1E1E1E] border border-[#D4AF37]/30 hover:border-[#F5D76E] text-[#F5D76E] transition-colors shrink-0"
+              >
+                <Bell className="w-4 h-4 text-[#D4AF37]" aria-hidden="true" />
+                {unreadNotificationsCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] text-[#080808] text-[10px] font-black leading-none flex items-center justify-center shadow">
+                    {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
+                  </span>
+                )}
+              </button>
+            )}
+
             <button
+              type="button"
               onClick={onOpenAi}
               aria-label={t('aiAssistant', language)}
-              className="px-3.5 py-2 text-xs font-bold text-[#080808] bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] hover:brightness-110 rounded-xl transition-all shadow-sm flex items-center gap-2 whitespace-nowrap shrink-0"
+              className="px-3 py-1.5 text-xs font-semibold text-[#F5D76E] bg-[#141414] hover:bg-[#1E1E1E] border border-[#D4AF37]/40 hover:border-[#F5D76E] rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
-              <Sparkles className="w-3.5 h-3.5 text-[#080808]" aria-hidden="true" />
-              <span className="hidden sm:inline">{t('aiAssistant', language)}</span>
+              <Sparkles className="w-3.5 h-3.5 text-[#D4AF37]" aria-hidden="true" />
+              <span className="hidden sm:inline">{t('askAiShort', language) || 'Ask AI'}</span>
             </button>
 
             <select
+              id="navbar-language-select"
               value={language}
               onChange={e => setLanguage(e.target.value)}
               aria-label="Select language"
-              className="px-2.5 py-2 text-xs font-semibold text-white bg-[#171717] hover:bg-[#222222] rounded-xl transition-colors border border-[#D4AF37]/30 focus:outline-none focus:ring-2 focus:ring-[#D4AF37] max-w-[140px]"
+              className="px-2.5 py-1.5 text-xs font-medium text-white bg-[#141414] hover:bg-[#1E1E1E] rounded-lg transition-colors border border-[#D4AF37]/25 focus:outline-none focus:border-[#F5D76E] max-w-[116px] sm:max-w-[132px]"
             >
               {LANGUAGES.map(lang => (
                 <option key={lang.code} value={lang.code} className="bg-[#111111] text-white">
@@ -132,29 +149,40 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </option>
               ))}
             </select>
+
+            <button
+              type="button"
+              onClick={onOpenAuth}
+              className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                citizenUser
+                  ? 'bg-[#171717] text-[#F5D76E] border border-[#D4AF37]/50 hover:border-[#F5D76E]'
+                  : 'bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] text-[#080808] hover:brightness-110'
+              }`}
+            >
+              <User className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{citizenUser ? userFirstName : t('signInBtn', language) || 'Sign in'}</span>
+            </button>
           </div>
         </div>
 
-        {/* Mobile / Tablet Navigation Strip */}
-        <nav aria-label="Mobile navigation" className="flex lg:hidden items-center gap-2 overflow-x-auto pb-2.5 pt-1 text-xs font-semibold">
-          {[
-            { id: 'home', label: t('home', language) },
-            { id: 'questionnaire', label: t('checkEligibility', language) },
-            { id: 'directory', label: t('allSchemes', language) },
-            { id: 'documents', label: t('documentGuide', language) },
-            { id: 'tracker', label: `${t('tracker', language)}${savedCount > 0 ? ` (${savedCount})` : ''}` },
-            { id: 'admin', label: t('admin', language) },
-          ].map(item => (
+        {/* Compact Mobile Navigation Strip */}
+        <nav
+          aria-label="Mobile navigation"
+          className="flex lg:hidden items-center gap-4 overflow-x-auto h-10 border-t border-[#D4AF37]/15 text-xs font-medium"
+        >
+          {navItems.map(item => (
             <button
               key={item.id}
+              type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0 transition-colors border ${
-                activeTab === item.id
-                  ? 'bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] text-[#080808] border-[#F5D76E]'
-                  : 'bg-[#171717] text-[#B8B8B8] border-[#D4AF37]/20 hover:text-white hover:border-[#D4AF37]/50'
+              className={`whitespace-nowrap shrink-0 py-1.5 transition-colors ${
+                item.active
+                  ? 'text-[#F5D76E] font-bold border-b-2 border-[#D4AF37]'
+                  : 'text-[#B8B8B8] hover:text-white'
               }`}
             >
               {item.label}
+              {item.count !== undefined ? ` (${item.count})` : ''}
             </button>
           ))}
         </nav>
@@ -162,4 +190,3 @@ export const Navbar: React.FC<NavbarProps> = ({
     </header>
   );
 };
-

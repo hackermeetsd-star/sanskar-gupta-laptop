@@ -1,6 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { Navbar } from './components/Navbar';
-import { Hero } from './components/Hero';
+import { Hero, SmartSearchPayload } from './components/Hero';
+import { HomeShowcaseSections } from './components/HomeShowcaseSections';
+import { CitizenServicesHub } from './components/CitizenServicesHub';
+import { AboutPage } from './components/AboutPage';
+import { AuthProfileModal } from './components/AuthProfileModal';
 import { Questionnaire } from './components/Questionnaire';
 import { ResultsDashboard } from './components/ResultsDashboard';
 import { SchemeDirectory } from './components/SchemeDirectory';
@@ -11,11 +15,25 @@ import { AiAssistantModal } from './components/AiAssistantModal';
 import { Footer } from './components/Footer';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { DocumentGuideSection } from './components/DocumentGuideSection';
-import { SchemeTranslationProvider, useSchemeTranslation } from './context/SchemeTranslationContext';
-import { FileText, ArrowRight, Sprout, Users, GraduationCap, HeartPulse, Home, Briefcase, Coins, Shield } from 'lucide-react';
+import { SchemeOfficeFinderModal, SchemeOfficeFinderTarget } from './components/SchemeOfficeFinderModal';
+import { AppointmentBookingModal, AppointmentBookingTarget } from './components/AppointmentBookingModal';
+import { NotificationsDrawer } from './components/NotificationsDrawer';
+import { SchemeTranslationProvider } from './context/SchemeTranslationContext';
 import { LANGUAGES } from './i18n';
-import { SCHEME_CATEGORIES } from './data/schemeCategories';
-import { Scheme, SchemeStats, UserProfile, EligibilityResults, SavedScheme } from './types';
+import { INDIAN_STATES_AND_UTS } from './data/indianStatesDistricts';
+import {
+  Scheme,
+  SchemeStats,
+  UserProfile,
+  EligibilityResults,
+  SavedScheme,
+  AiUiAction,
+  CitizenUser,
+  SelectedOffice,
+  UserLocationContext,
+  OfficeAppointment,
+  CitizenNotification,
+} from './types';
 
 const RECENTLY_VIEWED_KEY = 'schemesetu_recently_viewed';
 const LANGUAGE_STORAGE_KEY = 'schemesetu_language';
@@ -34,9 +52,19 @@ interface AppContentProps {
 }
 
 const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
-  const { st, dtDoc, tCategory } = useSchemeTranslation();
   const [activeTab, setActiveTab] = useState<string>('home');
-  const [directoryCategory, setDirectoryCategory] = useState<string>('All');
+  const [directoryPreset, setDirectoryPreset] = useState<{
+    category: string;
+    state: string;
+    search: string;
+    token: number;
+  }>({ category: 'All', state: 'All', search: '', token: 0 });
+  const [documentPreset, setDocumentPreset] = useState<{
+    documentId: string | null;
+    state: string | null;
+    focusSection: 'office' | 'top' | null;
+    token: number;
+  }>({ documentId: null, state: null, focusSection: null, token: 0 });
   const [stats, setStats] = useState<SchemeStats>({
     total: 0,
     central: 0,
@@ -59,8 +87,22 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
     }
   });
   const [isAiOpen, setIsAiOpen] = useState(false);
-  const [docBannerError, setDocBannerError] = useState(false);
+  const [isAuthOpen, setIsAuthOpen] = useState(false);
+  // Bearer token stays strictly in React memory (never persisted in localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [citizenUser, setCitizenUser] = useState<CitizenUser | null>(null);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+
+  // Location, Selected Office, Appointments & Notifications State
+  const [appointments, setAppointments] = useState<OfficeAppointment[]>([]);
+  const [notifications, setNotifications] = useState<CitizenNotification[]>([]);
+  const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
+  const [isNotificationsOpen, setIsNotificationsOpen] = useState<boolean>(false);
+  const [trackerInitialSubTab, setTrackerInitialSubTab] = useState<'schemes' | 'appointments'>('schemes');
+  const [selectedOffice, setSelectedOffice] = useState<SelectedOffice | null>(null);
+  const [userLocation, setUserLocation] = useState<UserLocationContext | null>(null);
+  const [officeFinderTarget, setOfficeFinderTarget] = useState<SchemeOfficeFinderTarget | null>(null);
+  const [appointmentBookingTarget, setAppointmentBookingTarget] = useState<AppointmentBookingTarget | null>(null);
 
   useEffect(() => {
     fetchStats();
@@ -69,6 +111,11 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
     return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
   }, []);
+
+  useEffect(() => {
+    fetchAppointments();
+    fetchNotifications();
+  }, [authToken]);
 
   const fetchStats = async () => {
     try {
@@ -90,6 +137,37 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
     }
   };
 
+  const fetchAppointments = async () => {
+    try {
+      const res = await fetch('/api/appointments', {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.appointments)) {
+        setAppointments(data.appointments);
+      }
+    } catch (err) {
+      console.error('Failed to fetch appointments', err);
+    }
+  };
+
+  const fetchNotifications = async () => {
+    try {
+      const res = await fetch('/api/notifications', {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.notifications)) {
+        setNotifications(data.notifications);
+        setUnreadNotificationsCount(typeof data.unreadCount === 'number' ? data.unreadCount : 0);
+      }
+    } catch (err) {
+      console.error('Failed to fetch notifications', err);
+    }
+  };
+
   const handleOpenScheme = (scheme: Scheme) => {
     setSelectedScheme(scheme);
     setRecentlyViewed(prev => {
@@ -103,9 +181,27 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
     });
   };
 
+  const handleOpenSchemeById = async (schemeId: string) => {
+    try {
+      const res = await fetch(`/api/schemes/${encodeURIComponent(schemeId)}`);
+      if (!res.ok) return;
+      const scheme: Scheme = await res.json();
+      handleOpenScheme(scheme);
+    } catch (err) {
+      console.error('Failed to load scheme by id', err);
+    }
+  };
+
   const handleResultsEvaluated = (results: EligibilityResults, profile: UserProfile) => {
     setEligibilityResults(results);
     setUserProfile(profile);
+    if (profile.state && profile.state !== 'All' && !userLocation?.lat && !userLocation?.pinCode) {
+      setUserLocation({
+        state: profile.state,
+        source: 'profile',
+        label: profile.state,
+      });
+    }
     setActiveTab('results');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -119,6 +215,7 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
       });
       if (res.ok) {
         fetchSavedSchemes();
+        fetchNotifications();
       }
     } catch (err) {
       console.error('Failed to save scheme', err);
@@ -134,6 +231,7 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
       });
       if (res.ok) {
         fetchSavedSchemes();
+        fetchNotifications();
       }
     } catch (err) {
       console.error('Failed to update status', err);
@@ -153,64 +251,379 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
     }
   };
 
-  const openCategoryInDirectory = (category: string) => {
-    setDirectoryCategory(category);
+  const handleRescheduleAppointment = async (id: string, preferred_date: string, preferred_slot: string) => {
+    try {
+      const res = await fetch(`/api/appointments/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({ preferred_date, preferred_slot, status: 'Rescheduled' }),
+      });
+      if (res.ok) {
+        fetchAppointments();
+        fetchNotifications();
+      }
+    } catch (err) {
+      console.error('Failed to reschedule appointment', err);
+    }
+  };
+
+  const handleCancelAppointment = async (id: string) => {
+    try {
+      const res = await fetch(`/api/appointments/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({ status: 'Cancelled' }),
+      });
+      if (res.ok) {
+        fetchAppointments();
+        fetchNotifications();
+      }
+    } catch (err) {
+      console.error('Failed to cancel appointment', err);
+    }
+  };
+
+  const handleDeleteAppointment = async (id: string) => {
+    try {
+      const res = await fetch(`/api/appointments/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+      });
+      if (res.ok) {
+        fetchAppointments();
+      }
+    } catch (err) {
+      console.error('Failed to delete appointment', err);
+    }
+  };
+
+  const handleMarkNotificationRead = async (id: string) => {
+    try {
+      await fetch('/api/notifications/read', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({ id }),
+      });
+      fetchNotifications();
+    } catch (err) {
+      console.error('Failed to mark notification read', err);
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    try {
+      await fetch('/api/notifications/read', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({ all: true }),
+      });
+      fetchNotifications();
+    } catch (err) {
+      console.error('Failed to mark all notifications read', err);
+    }
+  };
+
+  const handleDeleteNotification = async (id: string) => {
+    try {
+      await fetch(`/api/notifications/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+      });
+      fetchNotifications();
+    } catch (err) {
+      console.error('Failed to delete notification', err);
+    }
+  };
+
+  const handleBookAppointmentFromOffice = (
+    office: SelectedOffice,
+    extraMeta?: {
+      schemeId?: string;
+      schemeTitle?: string;
+      documentId?: string;
+      documentName?: string;
+      department?: string;
+      officialAppointmentUrl?: string;
+    }
+  ) => {
+    setSelectedOffice(office);
+    setAppointmentBookingTarget({
+      office,
+      schemeId: extraMeta?.schemeId ?? office.schemeId ?? officeFinderTarget?.scheme?.id,
+      schemeTitle: extraMeta?.schemeTitle ?? office.schemeTitle ?? officeFinderTarget?.scheme?.title,
+      documentId: extraMeta?.documentId ?? office.documentId,
+      documentName: extraMeta?.documentName ?? office.documentName,
+      department: extraMeta?.department ?? office.department ?? officeFinderTarget?.department,
+      officialAppointmentUrl: extraMeta?.officialAppointmentUrl,
+    });
+  };
+
+  const openDirectoryWithPreset = (preset?: {
+    category?: string;
+    state?: string;
+    search?: string;
+  }) => {
+    setDirectoryPreset({
+      category: preset?.category || 'All',
+      state: preset?.state || 'All',
+      search: preset?.search || '',
+      token: Date.now(),
+    });
     setActiveTab('directory');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const savedSchemeIds = savedSchemes.map(s => s.scheme_id);
+  const openDocumentsPortal = (
+    documentId?: string,
+    focusSection: 'office' | 'top' = 'top',
+    stateName?: string | null
+  ) => {
+    setDocumentPreset({
+      documentId: documentId || null,
+      state: stateName || null,
+      focusSection,
+      token: Date.now(),
+    });
+    setActiveTab('documents');
+    if (focusSection !== 'office') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
 
-  const featuredCategories = [
-    {
-      title: st('featuredFarmersTitle'),
-      desc: st('featuredFarmersDesc'),
-      cat: 'Farmers and Agriculture',
-      icon: Sprout,
-    },
-    {
-      title: st('featuredWomenTitle'),
-      desc: st('featuredWomenDesc'),
-      cat: 'Girls and Women Empowerment',
-      icon: Users,
-    },
-    {
-      title: st('featuredEduTitle'),
-      desc: st('featuredEduDesc'),
-      cat: 'Education and Scholarships',
-      icon: GraduationCap,
-    },
-    {
-      title: st('featuredHealthTitle'),
-      desc: st('featuredHealthDesc'),
-      cat: 'Health and Medical Assistance',
-      icon: HeartPulse,
-    },
-    {
-      title: st('featuredHousingTitle'),
-      desc: st('featuredHousingDesc'),
-      cat: 'Housing and Home Construction',
-      icon: Home,
-    },
-    {
-      title: st('featuredMsmeTitle'),
-      desc: st('featuredMsmeDesc'),
-      cat: 'MSME and Entrepreneurship',
-      icon: Briefcase,
-    },
-    {
-      title: st('featuredPensionTitle'),
-      desc: st('featuredPensionDesc'),
-      cat: 'Pension and Retirement',
-      icon: Shield,
-    },
-    {
-      title: st('featuredFinanceTitle'),
-      desc: st('featuredFinanceDesc'),
-      cat: 'Financial Inclusion',
-      icon: Coins,
-    },
-  ];
+  const handleSmartSearch = ({ query, scope }: SmartSearchPayload) => {
+    const clean = query.trim();
+
+    if (scope === 'eligibility') {
+      setActiveTab('questionnaire');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    if (scope === 'document') {
+      openDocumentsPortal(undefined, 'top');
+      return;
+    }
+
+    if (scope === 'state') {
+      const matchedState = INDIAN_STATES_AND_UTS.find(
+        s => s.state.toLowerCase() === clean.toLowerCase() || s.state.toLowerCase().includes(clean.toLowerCase())
+      );
+      openDirectoryWithPreset({
+        state: matchedState ? matchedState.state : 'All',
+        search: matchedState ? '' : clean,
+      });
+      return;
+    }
+
+    // Scope 'all' or 'schemes': check if query matches a state cleanly, doc keyword, or search scheme directory
+    const lower = clean.toLowerCase();
+    const docHints = ['aadhaar', 'pan card', 'voter id', 'ration card', 'caste certificate', 'income certificate', 'domicile', 'birth certificate', 'passport', 'driving licence'];
+    if (scope === 'all' && docHints.some(h => lower.includes(h))) {
+      openDocumentsPortal(undefined, 'top');
+      return;
+    }
+
+    const exactState = INDIAN_STATES_AND_UTS.find(s => s.state.toLowerCase() === lower);
+    if (scope === 'all' && exactState) {
+      openDirectoryWithPreset({ state: exactState.state });
+      return;
+    }
+
+    openDirectoryWithPreset({ search: clean });
+  };
+
+  const handleAiAppAction = (action: AiUiAction) => {
+    setSelectedScheme(null);
+    setIsAiOpen(false);
+
+    if (action.type === 'open_notifications') {
+      setIsNotificationsOpen(true);
+      return;
+    }
+
+    if (action.type === 'open_scheme_detail' && action.schemeId) {
+      handleOpenSchemeById(action.schemeId);
+      return;
+    }
+
+    if (action.type === 'open_scheme_office_finder') {
+      if (action.schemeId) {
+        fetch(`/api/schemes/${encodeURIComponent(action.schemeId)}`)
+          .then(r => (r.ok ? r.json() : null))
+          .then((schemeObj: Scheme | null) => {
+            setOfficeFinderTarget({
+              scheme: schemeObj || undefined,
+              contextTitle: action.schemeTitle || action.documentName || schemeObj?.title,
+              department: action.department || schemeObj?.department,
+              officeTypeLabel: action.officeTypeLabel,
+              officeSearchQuery: action.officeSearchQuery,
+              officeServices: action.officeServices,
+              officialAuthorityNote: action.officialAuthorityNote,
+              officialPortalUrl: schemeObj?.official_link,
+              initialState: action.state || userLocation?.state,
+              initialDistrict: action.district || userLocation?.district,
+              initialCity: action.city || userLocation?.city,
+              initialPin: action.pinCode || userLocation?.pinCode,
+            });
+          })
+          .catch(() => {
+            setOfficeFinderTarget({
+              contextTitle: action.schemeTitle || action.documentName,
+              department: action.department,
+              officeTypeLabel: action.officeTypeLabel,
+              officeSearchQuery: action.officeSearchQuery,
+              officeServices: action.officeServices,
+              officialAuthorityNote: action.officialAuthorityNote,
+              initialState: action.state || userLocation?.state,
+              initialDistrict: action.district || userLocation?.district,
+              initialCity: action.city || userLocation?.city,
+              initialPin: action.pinCode || userLocation?.pinCode,
+            });
+          });
+      } else {
+        setOfficeFinderTarget({
+          contextTitle: action.schemeTitle || action.documentName || 'Nearby Government Office Finder',
+          department: action.department,
+          officeTypeLabel: action.officeTypeLabel,
+          officeSearchQuery: action.officeSearchQuery,
+          officeServices: action.officeServices,
+          officialAuthorityNote: action.officialAuthorityNote,
+          initialState: action.state || userLocation?.state,
+          initialDistrict: action.district || userLocation?.district,
+          initialCity: action.city || userLocation?.city,
+          initialPin: action.pinCode || userLocation?.pinCode,
+        });
+      }
+      return;
+    }
+
+    if (action.type === 'open_appointment_booking') {
+      const targetOffice: SelectedOffice | null =
+        action.officeName && action.officeAddress
+          ? {
+              id: `ai-office-${Date.now()}`,
+              name: action.officeName,
+              address: action.officeAddress,
+              phone: action.officePhone,
+              lat: action.officeLat ?? action.lat ?? userLocation?.lat ?? 21.2514,
+              lng: action.officeLng ?? action.lng ?? userLocation?.lng ?? 81.6296,
+              department: action.department,
+              officeTypeLabel: action.officeTypeLabel,
+              schemeId: action.schemeId,
+              schemeTitle: action.schemeTitle,
+              documentId: action.documentId,
+              documentName: action.documentName,
+              state: action.state,
+              district: action.district,
+              pinCode: action.pinCode,
+            }
+          : selectedOffice;
+
+      if (targetOffice) {
+        handleBookAppointmentFromOffice(targetOffice, {
+          schemeId: action.schemeId,
+          schemeTitle: action.schemeTitle,
+          documentId: action.documentId,
+          documentName: action.documentName,
+          department: action.department,
+        });
+      } else {
+        setOfficeFinderTarget({
+          contextTitle: action.schemeTitle || action.documentName || 'Select Office to Book Appointment',
+          department: action.department,
+          officeTypeLabel: action.officeTypeLabel,
+          officeSearchQuery: action.officeSearchQuery,
+          officeServices: action.officeServices,
+          officialAuthorityNote: action.officialAuthorityNote,
+          initialState: action.state || userLocation?.state,
+          initialCity: action.city || userLocation?.city,
+          initialPin: action.pinCode || userLocation?.pinCode,
+        });
+      }
+      return;
+    }
+
+    if (action.type === 'open_language' || action.tab === 'language-settings') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      setTimeout(() => {
+        const el = document.getElementById('navbar-language-select') as HTMLSelectElement | null;
+        if (el) {
+          el.focus();
+          el.classList.add('ring-2', 'ring-[#F5D76E]', 'border-[#F5D76E]');
+          setTimeout(() => {
+            el.classList.remove('ring-2', 'ring-[#F5D76E]', 'border-[#F5D76E]');
+          }, 2200);
+        }
+      }, 120);
+      return;
+    }
+
+    if (action.tab === 'directory' || action.type === 'open_directory') {
+      openDirectoryWithPreset({
+        category: action.category || 'All',
+        state: action.state || 'All',
+        search: action.search || '',
+      });
+      return;
+    }
+
+    if (action.tab === 'documents' || action.type === 'open_document' || action.type === 'open_office_finder') {
+      const nextFocus: 'office' | 'top' =
+        action.focusOfficeFinder || action.type === 'open_office_finder' ? 'office' : 'top';
+      openDocumentsPortal(action.documentId || undefined, nextFocus, action.state || null);
+      return;
+    }
+
+    const validTabs = new Set([
+      'home',
+      'questionnaire',
+      'results',
+      'directory',
+      'documents',
+      'services',
+      'about',
+      'tracker',
+      'admin',
+    ]);
+    const nextTab = validTabs.has(action.tab) ? action.tab : 'home';
+    if (nextTab === 'tracker') {
+      setTrackerInitialSubTab(
+        /appointment|visit|booking/i.test(action.label || '') ? 'appointments' : 'schemes'
+      );
+    }
+    if (nextTab === 'results' && (!eligibilityResults || !userProfile)) {
+      setActiveTab('questionnaire');
+    } else {
+      setActiveTab(nextTab);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const navigateToTab = (tab: string) => {
+    if (tab === 'directory') {
+      setDirectoryPreset({ category: 'All', state: 'All', search: '', token: Date.now() });
+    }
+    if (tab === 'tracker') {
+      setTrackerInitialSubTab('schemes');
+    }
+    if (tab !== 'documents') setActiveDocument(null);
+    setActiveTab(tab);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const savedSchemeIds = savedSchemes.map(s => s.scheme_id);
 
   return (
     <div className="min-h-screen bg-[#080808] text-white font-sans flex flex-col selection:bg-[#D4AF37] selection:text-[#080808]">
@@ -231,16 +644,16 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
         </div>
       )}
 
-      {/* Top Navbar */}
+      {/* Top Sticky Navbar */}
       <Navbar
         activeTab={activeTab}
-        setActiveTab={tab => {
-          if (tab === 'directory') setDirectoryCategory('All');
-          if (tab !== 'documents') setActiveDocument(null);
-          setActiveTab(tab);
-        }}
+        setActiveTab={navigateToTab}
         savedCount={savedSchemes.length}
+        unreadNotificationsCount={unreadNotificationsCount}
+        citizenUser={citizenUser}
+        onOpenAuth={() => setIsAuthOpen(true)}
         onOpenAi={() => setIsAiOpen(true)}
+        onOpenNotifications={() => setIsNotificationsOpen(true)}
         language={language}
         setLanguage={setLanguage}
       />
@@ -250,176 +663,82 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
         {activeTab === 'home' && (
           <>
             <Hero
-              onStartEligibility={() => {
-                setActiveTab('questionnaire');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              onExploreSchemes={() => openCategoryInDirectory('All')}
+              onStartEligibility={() => navigateToTab('questionnaire')}
+              onExploreSchemes={() => openDirectoryWithPreset()}
+              onOpenAi={() => setIsAiOpen(true)}
+              onSmartSearch={handleSmartSearch}
+              onSelectSchemeDirect={handleOpenScheme}
+              onOpenDocumentDirect={docId => openDocumentsPortal(docId, 'top')}
+              onOpenStateDirect={stateName => openDirectoryWithPreset({ state: stateName })}
               stats={stats}
               language={language}
             />
 
-            {/* Welfare Categories Section */}
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 space-y-14">
-              <div>
-                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-8">
-                  <div>
-                    <span className="text-xs font-bold uppercase tracking-wider text-[#D4AF37]">
-                      {stats.categories_count || 35} {st('officialWelfareHeader')} ·{' '}
-                      {stats.total > 0 ? stats.total.toLocaleString('en-IN') : ''} {st('verifiedSchemesLabel')}
-                    </span>
-                    <h2 className="text-2xl sm:text-3xl font-extrabold text-white mt-1">
-                      {st('exploreCategoriesTitle')}
-                    </h2>
-                    <p className="text-[#B8B8B8] text-sm mt-1">
-                      {st('exploreCategoriesSub')}
-                    </p>
-                  </div>
-
-                  <button
-                    onClick={() => openCategoryInDirectory('All')}
-                    className="px-4 py-2.5 rounded-xl bg-[#171717] hover:bg-[#222222] border border-[#D4AF37]/30 text-xs font-bold text-[#F5D76E] inline-flex items-center gap-1.5 self-start sm:self-auto"
-                  >
-                    <span>
-                      {st('browseAllCategoriesBtn')} ({stats.categories_count || 35})
-                    </span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-                  {featuredCategories.map((item, idx) => {
-                    const IconComp = item.icon;
-                    const count = stats.byCategory?.[item.cat] || 0;
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => openCategoryInDirectory(item.cat)}
-                        className="text-left bg-[#171717] p-6 rounded-2xl border border-[#D4AF37]/25 hover:border-[#F5D76E] shadow-lg transition-all cursor-pointer group flex flex-col justify-between"
-                      >
-                        <div>
-                          <div className="flex items-center justify-between mb-4">
-                            <div className="w-10 h-10 rounded-xl bg-[#111111] border border-[#D4AF37]/40 flex items-center justify-center">
-                              <IconComp className="w-5 h-5 text-[#D4AF37]" aria-hidden="true" />
-                            </div>
-                            {count > 0 && (
-                              <span className="text-xs font-mono font-bold text-[#F5D76E] tabular-nums">
-                                {count.toLocaleString('en-IN')}
-                              </span>
-                            )}
-                          </div>
-                          <h3 className="text-base font-bold text-white group-hover:text-[#F5D76E] transition-colors">
-                            {item.title}
-                          </h3>
-                          <p className="text-xs text-[#B8B8B8] mt-1.5 leading-relaxed">{item.desc}</p>
-                        </div>
-                        <div className="mt-5 pt-4 border-t border-[#D4AF37]/15 flex items-center justify-between text-xs font-bold text-[#D4AF37]">
-                          <span>{st('viewSchemesLink')}</span>
-                          <span className="group-hover:translate-x-1 transition-transform">{st('exploreLink')}</span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Quick Access Bar for All 35 Categories */}
-                <div className="mt-6 bg-[#111111] rounded-2xl border border-[#D4AF37]/20 p-5">
-                  <div className="text-xs font-bold uppercase tracking-wider text-[#B8B8B8] mb-3">
-                    {st('allWelfareSectorsTitle')} ({SCHEME_CATEGORIES.length})
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {SCHEME_CATEGORIES.map(cat => {
-                      const cnt = stats.byCategory?.[cat];
-                      return (
-                        <button
-                          key={cat}
-                          type="button"
-                          onClick={() => openCategoryInDirectory(cat)}
-                          className="px-3 py-1.5 rounded-lg bg-[#171717] hover:bg-[#242424] border border-[#D4AF37]/20 hover:border-[#F5D76E] text-xs font-medium text-[#B8B8B8] hover:text-white transition-colors inline-flex items-center gap-1.5"
-                        >
-                          <span>{tCategory(cat)}</span>
-                          {cnt !== undefined && (
-                            <span className="text-[11px] font-mono font-bold text-[#D4AF37] tabular-nums">
-                              ({cnt})
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-
-              {/* Dedicated DOCUMENT KAISE BANWAYEIN Dashboard Card (Preserved Module) */}
-              <section
-                aria-label="Document Kaise Banwayein"
-                className="bg-[#111111] rounded-3xl border border-[#D4AF37]/40 shadow-2xl overflow-hidden hover:border-[#F5D76E] transition-colors text-white"
-              >
-                <div className="grid grid-cols-1 lg:grid-cols-12 items-center">
-                  <div className="lg:col-span-7 p-8 sm:p-10 space-y-4">
-                    <div className="flex items-center gap-3">
-                      <div className="w-11 h-11 rounded-2xl bg-[#171717] border border-[#D4AF37]/50 text-[#D4AF37] flex items-center justify-center shadow-sm">
-                        <FileText className="w-6 h-6" aria-hidden="true" />
-                      </div>
-                      <span className="text-xs font-bold uppercase tracking-wider text-[#F5D76E]">
-                        {st('docBannerTag')}
-                      </span>
-                    </div>
-
-                    <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
-                      <span className="text-[#F5D76E]">DOCUMENT</span> KAISE BANWAYEIN
-                    </h2>
-
-                    <p className="text-white/95 text-base font-medium leading-relaxed">
-                      {st('docBannerSubtitle')}
-                    </p>
-
-                    <p className="text-xs sm:text-sm text-[#B8B8B8] leading-relaxed">
-                      {st('docBannerDesc')}
-                    </p>
-
-                    <div className="pt-2 flex flex-wrap items-center gap-3">
-                      <button
-                        onClick={() => {
-                          setActiveTab('documents');
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }}
-                        className="px-6 py-3.5 bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] hover:brightness-110 text-[#080808] font-extrabold text-sm rounded-xl shadow-lg shadow-[#D4AF37]/10 transition-all inline-flex items-center gap-2"
-                      >
-                        <FileText className="w-4 h-4 text-[#080808]" aria-hidden="true" />
-                        <span>{dtDoc('allDocuments')}</span>
-                        <ArrowRight className="w-4 h-4" aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="lg:col-span-5 h-56 sm:h-64 lg:h-full bg-[#171717] relative overflow-hidden border-t lg:border-t-0 lg:border-l border-[#D4AF37]/25">
-                    {!docBannerError ? (
-                      <img
-                        src="/src/assets/images/document_guide_banner_1796213470108.jpg"
-                        alt="Document Kaise Banwayein — Indian Certificates and Identity Guide"
-                        referrerPolicy="no-referrer"
-                        onError={() => setDocBannerError(true)}
-                        className="w-full h-full object-cover opacity-90"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex flex-col items-center justify-center p-8 bg-gradient-to-br from-[#171717] to-[#080808] text-white text-center">
-                        <FileText className="w-14 h-14 text-[#D4AF37] mb-3" aria-hidden="true" />
-                        <p className="font-bold text-base text-[#F5D76E]">DOCUMENT KAISE BANWAYEIN</p>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </section>
-            </div>
+            <HomeShowcaseSections
+              stats={stats}
+              savedSchemeIds={savedSchemeIds}
+              onOpenDirectory={openDirectoryWithPreset}
+              onSelectScheme={handleOpenScheme}
+              onSaveScheme={handleSaveScheme}
+              onOpenDocuments={(docId, focus) => openDocumentsPortal(docId, focus || 'top')}
+              onStartEligibility={() => navigateToTab('questionnaire')}
+              onOpenServices={() => navigateToTab('services')}
+              onOpenTracker={() => navigateToTab('tracker')}
+              onOpenAi={() => setIsAiOpen(true)}
+            />
           </>
+        )}
+
+        {activeTab === 'services' && (
+          <CitizenServicesHub
+            stats={stats}
+            savedSchemes={savedSchemes}
+            appointmentsCount={appointments.length}
+            citizenUser={citizenUser}
+            hasRecentResults={Boolean(eligibilityResults && userProfile)}
+            eligibilityResults={eligibilityResults}
+            language={language}
+            setLanguage={setLanguage}
+            onStartEligibility={() => navigateToTab('questionnaire')}
+            onViewResults={() => navigateToTab('results')}
+            onOpenDirectory={() => openDirectoryWithPreset()}
+            onOpenDocuments={(docId, focus) => openDocumentsPortal(docId, focus || 'top')}
+            onOpenTracker={() => navigateToTab('tracker')}
+            onOpenAppointments={() => {
+              setTrackerInitialSubTab('appointments');
+              setActiveTab('tracker');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenSchemeOfficeFinder={() =>
+              setOfficeFinderTarget({
+                contextTitle: 'Nearby Government Office & Citizen Service Kendra Finder',
+                department: 'District Collectorate / CSC / Citizen Facilitation Desk',
+                officeTypeLabel: 'Government Service Office',
+                initialState: userLocation?.state || citizenUser?.state,
+                initialDistrict: userLocation?.district || citizenUser?.district,
+                initialCity: userLocation?.city,
+                initialPin: userLocation?.pinCode,
+              })
+            }
+            onOpenAi={() => setIsAiOpen(true)}
+            onOpenAuth={() => setIsAuthOpen(true)}
+          />
+        )}
+
+        {activeTab === 'about' && (
+          <AboutPage
+            stats={stats}
+            onOpenDirectory={() => openDirectoryWithPreset()}
+            onOpenServices={() => navigateToTab('services')}
+            onOpenAdmin={() => navigateToTab('admin')}
+          />
         )}
 
         {activeTab === 'questionnaire' && (
           <Questionnaire
             onResultsEvaluated={handleResultsEvaluated}
             language={language}
+            prefillUser={citizenUser}
           />
         )}
 
@@ -440,7 +759,10 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
             onSaveScheme={handleSaveScheme}
             savedSchemeIds={savedSchemeIds}
             language={language}
-            initialCategory={directoryCategory}
+            initialCategory={directoryPreset.category}
+            initialState={directoryPreset.state}
+            initialSearch={directoryPreset.search}
+            navigationToken={directoryPreset.token}
             recentlyViewed={recentlyViewed}
             stats={stats}
           />
@@ -450,6 +772,17 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
           <DocumentGuideSection
             language={language}
             setLanguage={setLanguage}
+            targetDocumentId={documentPreset.documentId}
+            targetState={documentPreset.state}
+            targetFocusSection={documentPreset.focusSection}
+            navigationToken={documentPreset.token}
+            selectedOffice={selectedOffice}
+            userLocation={userLocation}
+            onSelectOffice={setSelectedOffice}
+            onBookAppointmentForOffice={(office, meta) =>
+              handleBookAppointmentFromOffice(office, meta)
+            }
+            onLocationResolved={setUserLocation}
             onActiveDocumentChange={setActiveDocument}
           />
         )}
@@ -457,8 +790,21 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
         {activeTab === 'tracker' && (
           <ApplicationTracker
             savedSchemes={savedSchemes}
+            appointments={appointments}
+            initialSubTab={trackerInitialSubTab}
             onUpdateStatus={handleUpdateStatus}
             onRemoveScheme={handleRemoveScheme}
+            onRescheduleAppointment={handleRescheduleAppointment}
+            onCancelAppointment={handleCancelAppointment}
+            onDeleteAppointment={handleDeleteAppointment}
+            onOpenOfficeFinder={() =>
+              setOfficeFinderTarget({
+                contextTitle: 'Find Nearby Government Office & Book Assistance Visit',
+                department: 'District Service Centre / Scheme Facilitation Office',
+                initialState: userLocation?.state || citizenUser?.state,
+                initialDistrict: userLocation?.district || citizenUser?.district,
+              })
+            }
             language={language}
           />
         )}
@@ -476,8 +822,119 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
         scheme={selectedScheme}
         onClose={() => setSelectedScheme(null)}
         onSaveScheme={handleSaveScheme}
+        onFindNearestOffice={scheme => {
+          setSelectedScheme(null);
+          setOfficeFinderTarget({
+            scheme,
+            initialState:
+              userLocation?.state ||
+              (scheme.state_applicability && scheme.state_applicability !== 'All'
+                ? scheme.state_applicability
+                : citizenUser?.state),
+            initialDistrict: userLocation?.district || citizenUser?.district,
+          });
+        }}
+        onAskAiAboutScheme={scheme => {
+          setSelectedScheme(scheme);
+          setIsAiOpen(true);
+        }}
         isSaved={selectedScheme ? savedSchemeIds.includes(selectedScheme.id) : false}
         language={language}
+      />
+
+      {/* Scheme / Citizen Government Office Finder Modal */}
+      <SchemeOfficeFinderModal
+        target={officeFinderTarget}
+        selectedOffice={selectedOffice}
+        userLocation={userLocation}
+        language={language}
+        onClose={() => setOfficeFinderTarget(null)}
+        onSelectOffice={setSelectedOffice}
+        onBookAppointment={office => handleBookAppointmentFromOffice(office)}
+        onLocationResolved={setUserLocation}
+      />
+
+      {/* Appointment Booking Modal */}
+      <AppointmentBookingModal
+        target={appointmentBookingTarget}
+        citizenUser={citizenUser}
+        authToken={authToken}
+        onClose={() => setAppointmentBookingTarget(null)}
+        onBooked={appt => {
+          setAppointments(prev => [appt, ...prev.filter(a => a.id !== appt.id)]);
+          fetchAppointments();
+          fetchNotifications();
+        }}
+        onViewAppointments={() => {
+          setOfficeFinderTarget(null);
+          setIsAiOpen(false);
+          setTrackerInitialSubTab('appointments');
+          setActiveTab('tracker');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+      />
+
+      {/* Notifications Drawer */}
+      <NotificationsDrawer
+        isOpen={isNotificationsOpen}
+        notifications={notifications}
+        unreadCount={unreadNotificationsCount}
+        onClose={() => setIsNotificationsOpen(false)}
+        onMarkRead={handleMarkNotificationRead}
+        onMarkAllRead={handleMarkAllNotificationsRead}
+        onDelete={handleDeleteNotification}
+        onNavigateTab={tab => {
+          if (tab === 'tracker') {
+            setTrackerInitialSubTab('appointments');
+            setActiveTab('tracker');
+          } else {
+            navigateToTab(tab);
+          }
+        }}
+      />
+
+      {/* Citizen Auth & Profile Modal */}
+      <AuthProfileModal
+        isOpen={isAuthOpen}
+        onClose={() => setIsAuthOpen(false)}
+        citizenUser={citizenUser}
+        authToken={authToken}
+        savedCount={savedSchemes.length}
+        onAuthSuccess={(user, token) => {
+          setCitizenUser(user);
+          setAuthToken(token);
+          if (user.state && user.state !== 'All' && !userLocation?.lat && !userLocation?.pinCode) {
+            setUserLocation({
+              state: user.state,
+              district: user.district,
+              source: 'profile',
+              label:
+                user.district && user.district !== 'All Districts'
+                  ? `${user.district}, ${user.state}`
+                  : user.state,
+            });
+          }
+        }}
+        onProfileUpdated={user => {
+          setCitizenUser(user);
+          if (user.state && user.state !== 'All' && !userLocation?.lat && !userLocation?.pinCode) {
+            setUserLocation({
+              state: user.state,
+              district: user.district,
+              source: 'profile',
+              label:
+                user.district && user.district !== 'All Districts'
+                  ? `${user.district}, ${user.state}`
+                  : user.state,
+            });
+          }
+        }}
+        onLoggedOut={() => {
+          setCitizenUser(null);
+          setAuthToken(null);
+        }}
+        onUseProfileForEligibility={() => navigateToTab('questionnaire')}
+        onNavigateTab={navigateToTab}
       />
 
       {/* AI Assistant Modal */}
@@ -485,17 +942,38 @@ const AppContent: React.FC<AppContentProps> = ({ language, setLanguage }) => {
         isOpen={isAiOpen}
         onClose={() => setIsAiOpen(false)}
         language={language}
+        setLanguage={setLanguage}
+        onAppAction={handleAiAppAction}
+        onSelectOffice={setSelectedOffice}
+        onBookAppointmentForOffice={office => handleBookAppointmentFromOffice(office)}
+        onLocationUpdate={setUserLocation}
+        onToolsExecuted={toolsUsed => {
+          if (toolsUsed.includes('save_scheme_to_tracker')) {
+            fetchSavedSchemes();
+            fetchNotifications();
+          }
+          if (toolsUsed.includes('book_office_appointment')) {
+            fetchAppointments();
+            fetchNotifications();
+          }
+          if (toolsUsed.includes('get_notifications')) {
+            fetchNotifications();
+          }
+        }}
         aiContext={{
           activeTab,
           activeScheme: selectedScheme,
           activeDocument,
           userProfile,
+          selectedOffice,
+          userLocation,
+          citizenUser,
           savedCount: savedSchemes.length,
         }}
       />
 
       {/* Footer */}
-      <Footer language={language} />
+      <Footer language={language} onNavigate={navigateToTab} />
 
       {/* Offline Status Indicator */}
       <OfflineIndicator language={language} />

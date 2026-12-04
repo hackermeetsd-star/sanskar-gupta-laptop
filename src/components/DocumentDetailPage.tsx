@@ -41,7 +41,9 @@ import {
   DocumentTranslationContent,
   DocumentFAQ,
   DocumentChecklistItem,
-  DocumentApplicantCategoryDoc
+  DocumentApplicantCategoryDoc,
+  SelectedOffice,
+  UserLocationContext,
 } from '../types';
 import { INDIAN_STATES_AND_UTS, getStatePortalInfo } from '../data/indianStatesDistricts';
 import { LANGUAGES } from '../i18n';
@@ -54,8 +56,23 @@ interface DocumentDetailPageProps {
   documentId: string;
   initialState: string;
   initialDistrict: string;
+  focusSection?: 'office' | 'top' | null;
+  focusToken?: number;
   language: string;
   setLanguage: (lang: string) => void;
+  selectedOffice?: SelectedOffice | null;
+  userLocation?: UserLocationContext | null;
+  onSelectOffice?: (office: SelectedOffice) => void;
+  onBookAppointmentForOffice?: (
+    office: SelectedOffice,
+    meta?: {
+      documentId?: string;
+      documentName?: string;
+      department?: string;
+      officialAppointmentUrl?: string;
+    }
+  ) => void;
+  onLocationResolved?: (loc: UserLocationContext) => void;
   onContextLocationChange?: (state: string, district: string) => void;
   onBack: () => void;
 }
@@ -125,8 +142,15 @@ export const DocumentDetailPage: React.FC<DocumentDetailPageProps> = ({
   documentId,
   initialState,
   initialDistrict,
+  focusSection = null,
+  focusToken = 0,
   language,
   setLanguage,
+  selectedOffice = null,
+  userLocation = null,
+  onSelectOffice,
+  onBookAppointmentForOffice,
+  onLocationResolved,
   onContextLocationChange,
   onBack,
 }) => {
@@ -151,6 +175,21 @@ export const DocumentDetailPage: React.FC<DocumentDetailPageProps> = ({
   const trackingSectionRef = useRef<HTMLDivElement>(null);
   const translateCooldownUntilRef = useRef<number>(0);
   const autoTranslatedKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (initialState && initialState !== 'All') {
+      setSelectedState(initialState);
+    }
+  }, [initialState, focusToken]);
+
+  useEffect(() => {
+    if (!loading && doc && focusSection === 'office' && officeSectionRef.current) {
+      const timer = setTimeout(() => {
+        officeSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 150);
+      return () => clearTimeout(timer);
+    }
+  }, [loading, doc, focusSection, focusToken]);
 
   useEffect(() => {
     setCheckedDocs({});
@@ -1289,21 +1328,44 @@ export const DocumentDetailPage: React.FC<DocumentDetailPageProps> = ({
               </h2>
               <p className="text-xs sm:text-sm text-[#B8B8B8] leading-relaxed">{tDoc.appointment_info}</p>
             </div>
-            {effectiveAppointmentUrl ? (
-              <a
-                href={effectiveAppointmentUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#202020] hover:bg-[#080808] text-[#F5D76E] border border-[#D4AF37]/50 text-xs font-bold rounded-xl"
-              >
-                <span>{st('docOpenApptPortal')}</span>
-                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-              </a>
-            ) : (
-              <div className="text-[11px] text-[#F5D76E] bg-[#202020] px-3 py-2 rounded-xl border border-[#D4AF37]/25">
-                {st('docWalkInOfflineHint')} ({tDoc.department})
-              </div>
-            )}
+            <div className="space-y-2">
+              {effectiveAppointmentUrl ? (
+                <a
+                  href={effectiveAppointmentUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#202020] hover:bg-[#080808] text-[#F5D76E] border border-[#D4AF37]/50 text-xs font-bold rounded-xl"
+                >
+                  <span>{st('docOpenApptPortal')}</span>
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                </a>
+              ) : (
+                <div className="text-[11px] text-[#F5D76E] bg-[#202020] px-3 py-2 rounded-xl border border-[#D4AF37]/25">
+                  {st('docWalkInOfflineHint')} ({tDoc.department})
+                </div>
+              )}
+              {onBookAppointmentForOffice && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedOffice) {
+                      onBookAppointmentForOffice(selectedOffice, {
+                        documentId: doc.id,
+                        documentName: tDoc.name,
+                        department: tDoc.department,
+                        officialAppointmentUrl: effectiveAppointmentUrl,
+                      });
+                    } else {
+                      officeSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#D4AF37] hover:bg-[#F5D76E] text-[#080808] text-xs font-extrabold rounded-xl transition-colors cursor-pointer"
+                >
+                  <CalendarCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{selectedOffice ? `Book Visit at ${selectedOffice.name}` : 'Select Nearby Office & Book Visit'}</span>
+                </button>
+              )}
+            </div>
           </section>
 
           {/* Card 3: Track Application */}
@@ -1330,6 +1392,8 @@ export const DocumentDetailPage: React.FC<DocumentDetailPageProps> = ({
         {/* A. FIND NEAREST GOVERNMENT OFFICE (Google Maps Platform Real Places Finder) */}
         <div ref={officeSectionRef} id="nearest-office-section">
           <GovernmentOfficeFinder
+            contextTitle={tDoc.name}
+            documentId={doc.id}
             documentName={tDoc.name}
             departmentName={tDoc.department}
             officeSearchQuery={doc.office_search_query}
@@ -1337,6 +1401,27 @@ export const DocumentDetailPage: React.FC<DocumentDetailPageProps> = ({
             officialOfficeFinderUrl={safeExternalUrl(doc.office_finder_url)}
             selectedState={selectedState}
             selectedDistrict={selectedDistrict}
+            initialCity={userLocation?.city}
+            initialPin={userLocation?.pinCode}
+            initialCoords={
+              userLocation?.lat !== undefined && userLocation?.lng !== undefined
+                ? { lat: userLocation.lat, lng: userLocation.lng }
+                : null
+            }
+            selectedOfficeId={selectedOffice?.id || null}
+            onSelectOffice={onSelectOffice}
+            onBookAppointment={
+              onBookAppointmentForOffice
+                ? office =>
+                    onBookAppointmentForOffice(office, {
+                      documentId: doc.id,
+                      documentName: tDoc.name,
+                      department: tDoc.department,
+                      officialAppointmentUrl: effectiveAppointmentUrl,
+                    })
+                : undefined
+            }
+            onLocationResolved={onLocationResolved}
             language={language}
           />
         </div>

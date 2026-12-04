@@ -259,6 +259,7 @@ export const SCHEME_UI_LABELS: Record<string, Record<string, string>> = {
     qEvalError: 'Failed to evaluate eligibility. Please try again.',
     appRefPlaceholder: 'e.g. APP-2026-98123',
     removeBtn: 'Remove',
+    downloadAppBtn: 'Download App',
 
     // Modals & Offline Indicator
     offlineModeBanner: 'Offline Mode — Browsing via cached Service Worker data.',
@@ -681,6 +682,7 @@ export const SCHEME_UI_LABELS: Record<string, Record<string, string>> = {
     qEvalError: 'पात्रता जांचने में त्रुटि हुई। कृपया पुनः प्रयास करें।',
     appRefPlaceholder: 'जैसे APP-2026-98123',
     removeBtn: 'हटाएं',
+    downloadAppBtn: 'ऐप डाउनलोड करें',
 
     // Modals & Offline Indicator
     offlineModeBanner: 'ऑफ़लाइन मोड — कैश्ड डेटा का उपयोग किया जा रहा है।',

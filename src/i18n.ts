@@ -51,7 +51,13 @@ export const translations: Record<string, Record<string, string>> = {
     centralSchemes: "Central Schemes",
     stateSchemes: "State Schemes",
     statesCovered: "States & UTs Covered",
-    documentGuide: "Document Guide"
+    documentGuide: "Document Guide",
+    governmentSchemesNav: "Government Schemes",
+    documentsNav: "Documents",
+    citizenServicesNav: "Citizen Services",
+    aboutNav: "About",
+    askAiShort: "Ask AI",
+    signInBtn: "Sign in"
   },
   hi: {
     appTitle: "स्कीम सेतु",
@@ -70,7 +76,13 @@ export const translations: Record<string, Record<string, string>> = {
     centralSchemes: "केंद्रीय योजनाएं",
     stateSchemes: "राज्य योजनाएं",
     statesCovered: "राज्य एवं केंद्र शासित प्रदेश",
-    documentGuide: "दस्तावेज़ गाइड"
+    documentGuide: "दस्तावेज़ गाइड",
+    governmentSchemesNav: "सरकारी योजनाएं",
+    documentsNav: "दस्तावेज़",
+    citizenServicesNav: "नागरिक सेवाएं",
+    aboutNav: "हमारे बारे में",
+    askAiShort: "AI से पूछें",
+    signInBtn: "साइन इन"
   },
   cg: {
     appTitle: "स्कीम सेतु",

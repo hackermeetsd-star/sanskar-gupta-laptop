@@ -31,6 +31,9 @@ interface SchemeDirectoryProps {
   savedSchemeIds: string[];
   language: string;
   initialCategory?: string;
+  initialState?: string;
+  initialSearch?: string;
+  navigationToken?: number;
   recentlyViewed?: Scheme[];
   stats?: SchemeStats;
 }
@@ -77,6 +80,9 @@ export const SchemeDirectory: React.FC<SchemeDirectoryProps> = ({
   savedSchemeIds,
   language,
   initialCategory = 'All',
+  initialState = 'All',
+  initialSearch = '',
+  navigationToken = 0,
   recentlyViewed = [],
   stats: propStats,
 }) => {
@@ -113,10 +119,14 @@ export const SchemeDirectory: React.FC<SchemeDirectoryProps> = ({
   const [draftFilters, setDraftFilters] = useState<FilterState>({
     ...DEFAULT_FILTERS,
     category: initialCategory || 'All',
+    state: initialState || 'All',
+    search: initialSearch || '',
   });
   const [appliedFilters, setAppliedFilters] = useState<FilterState>({
     ...DEFAULT_FILTERS,
     category: initialCategory || 'All',
+    state: initialState || 'All',
+    search: initialSearch || '',
   });
 
   const [compareList, setCompareList] = useState<Scheme[]>([]);
@@ -136,12 +146,24 @@ export const SchemeDirectory: React.FC<SchemeDirectoryProps> = ({
   }, [propStats]);
 
   useEffect(() => {
+    if (navigationToken > 0) {
+      const next: FilterState = {
+        ...DEFAULT_FILTERS,
+        category: initialCategory || 'All',
+        state: initialState || 'All',
+        search: initialSearch || '',
+      };
+      setDraftFilters(next);
+      setAppliedFilters(next);
+      setPage(1);
+      return;
+    }
     if (initialCategory) {
       setDraftFilters(prev => ({ ...prev, category: initialCategory }));
       setAppliedFilters(prev => ({ ...prev, category: initialCategory }));
       setPage(1);
     }
-  }, [initialCategory]);
+  }, [initialCategory, initialState, initialSearch, navigationToken]);
 
   useEffect(() => {
     fetchSchemes(appliedFilters, page, pageSize);
@@ -690,7 +712,7 @@ export const SchemeDirectory: React.FC<SchemeDirectoryProps> = ({
       {/* Translation Status / Error Notice */}
       {language !== 'en' && batchTranslating && (
         <div className="px-4 py-3 rounded-xl bg-[#111111] border border-[#D4AF37]/35 text-xs text-[#F5D76E] flex items-center gap-2.5">
-          <Languages className="w-4 h-4 text-[#D4AF37] animate-pulse shrink-0" />
+          <Languages className="w-4 h-4 text-[#D4AF37] shrink-0" />
           <span>{st('translatingSchemesNote')}</span>
         </div>
       )}
@@ -754,7 +776,7 @@ export const SchemeDirectory: React.FC<SchemeDirectoryProps> = ({
                         <span className="mx-1.5 text-[#D4AF37]/60">·</span>
                         <span>{displayScheme.state_applicability}</span>
                       </div>
-                      <span className={`shrink-0 text-[11px] font-bold ${scheme.application_status === 'Closed' ? 'text-rose-400' : 'text-emerald-400'}`}>
+                      <span className={`shrink-0 text-[11px] font-bold ${scheme.application_status === 'Closed' ? 'text-rose-400' : 'text-[#F5D76E]'}`}>
                         {displayScheme.application_status || st('statusOpenOption')}
                       </span>
                     </div>
