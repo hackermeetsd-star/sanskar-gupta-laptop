@@ -1,0 +1,4 @@
+[install]
+# better-sqlite3 is only an external of the server bundle, so its native
+# compile (which needs node-gyp) is not needed to build the site.
+ignoreScripts = true
